@@ -1,12 +1,14 @@
 import copy
 import json
 import unittest
+from datetime import date
 from unittest.mock import Mock
 
 import pymysql
 
 from bridge.purchase_effects_contract import NativeResultUnverified, PurchaseEffectsError, digest, reconcile_price
-from bridge.purchase_price_source import FIXED_MARGIN_PROFILE, MAINTAIN_PROFILE, describe_native_price
+from bridge.purchase_price_source import (FIXED_MARGIN_PROFILE, MAINTAIN_PROFILE, PurchasePriceSource,
+                                          describe_native_price)
 from bridge.purchase_price_sql import PurchasePriceSql
 from bridge.tests.test_purchase_effects_contract import APP, SOURCE, price_request_v2
 
@@ -58,7 +60,7 @@ class NativePriceTests(unittest.TestCase):
                 ({'FechaTopePrecio': '2020-01-01'}, 'SGA_PRICE_MAINTAIN_TERMS_UNSUPPORTED'),
                 ({'NivelRespaldo': 2}, 'SGA_PRICE_BACKUP_LEVEL_UNSUPPORTED'),
                 ({'MargenMinDet': .1}, 'SGA_PRICE_MAINTAIN_TERMS_UNSUPPORTED'),
-                ({'PorcDesctoPromo': .1}, 'SGA_PRICE_PROMOTION_UNSUPPORTED'),
+                ({'PorcDesctoPromo': .1, 'FechaFinPromo': date(2026, 1, 31)}, 'SGA_PRICE_PROMOTION_UNSUPPORTED'),
                 ({'EnDolares': b'\1'}, 'SGA_PRICE_LEVEL_UNSUPPORTED'),
                 ({'TipoIVA': '04'}, 'SGA_PRICE_VAT_UNSUPPORTED'),
                 ({'NumeroUnidades': 2}, 'SGA_PRICE_PRESENTATION_UNSUPPORTED'),
@@ -68,6 +70,52 @@ class NativePriceTests(unittest.TestCase):
                 native = describe_native_price(SOURCE, 41, native_price_row(**overrides), profile=MAINTAIN_PROFILE)
                 self.assertNotEqual(lookup['native_checksum'], native['native_checksum'])
                 self.assertEqual(code, native['publication_block_code'])
+
+    def test_lookup_ignores_only_undated_discount_without_stock_promotion(self):
+        source = PurchasePriceSource(self.reader)
+        source.rows = Mock()
+        first_day, last_day = date(2026, 1, 1), date(2026, 1, 31)
+        cases = (
+            ({}, True),
+            ({'FechaIniPromo': first_day}, False),
+            ({'FechaFinPromo': last_day}, False),
+            ({'FechaIniPromo': first_day, 'FechaFinPromo': last_day}, False),
+            ({'AgotaExistPromo': b'\1'}, False),
+            ({'AgotaExistPromo': b'\1', 'PorcDesctoPromo': 0}, False),
+        )
+        for overrides, allowed in cases:
+            with self.subTest(overrides=overrides):
+                source.rows.return_value = [native_price_row(**{'PorcDesctoPromo': .16239, **overrides})]
+                price, = source.lookup([41], 1, profile=MAINTAIN_PROFILE)
+                self.assertEqual(allowed, price['publication_supported'])
+                if allowed:
+                    self.assertEqual(147.0, price['unit_price_excluded_tax'])
+                else:
+                    self.assertEqual('SGA_PRICE_PROMOTION_UNSUPPORTED', price['publication_block_code'])
+
+    def test_fixed_margin_with_undated_discount_publishes_once(self):
+        fixed = PurchasePriceSql({**self.config, 'profile': FIXED_MARGIN_PROFILE}, self.reader, APP)
+        row = native_price_row(CalculoPrecio=0, PorcDesctoPromo=.16239)
+        changed = {**row, 'VariacionDet': .0312, 'PrecioSugeridoDet': 169.6356}
+        fixed._locked_price = Mock(side_effect=[row, changed])
+        operation = approval(row, 150.12)
+
+        result = fixed._publish(self.connection, self.cursor, operation)
+        self.assertEqual('synchronized', result['status'])
+        self.assertEqual(150.12, result['effective_price']['unit_price_excluded_tax'])
+        journal = self.cursor.execute.call_args
+        for snapshot in journal.args[1][-3:-1]:
+            saved = json.loads(snapshot)['native']
+            self.assertEqual(('0.16239', False, None, None),
+                             (saved['PorcDesctoPromo'], saved['AgotaExistPromo'],
+                              saved['FechaIniPromo'], saved['FechaFinPromo']))
+
+        self.cursor.fetchone.return_value = {'request_hash': operation['request_checksum'], 'result': json.dumps(result)}
+        self.assertEqual(result, fixed._publish(self.connection, self.cursor, operation))
+        statements = [call.args[0] for call in self.cursor.execute.call_args_list]
+        self.assertEqual(1, sum(sql.startswith('UPDATE artsservsprecios') for sql in statements))
+        self.assertEqual(1, sum(sql.startswith('INSERT INTO') for sql in statements))
+        self.connection.commit.assert_called_once()
 
     def test_fixed_margin_uses_live_cost_to_match_native_consulta_de_precios(self):
         row = native_price_row(CalculoPrecio=0, CostoUnitDet=1347.18,

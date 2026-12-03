@@ -96,7 +96,8 @@ def _retail_block(row):
         return 'SGA_PRICE_PRESENTATION_UNSUPPORTED'
     if compute_vat(row) is None:
         return 'SGA_PRICE_VAT_UNSUPPORTED'
-    if row['PorcDesctoPromo'] != 0 or bit(row['AgotaExistPromo']):
+    has_promotion_dates = row['FechaIniPromo'] is not None or row['FechaFinPromo'] is not None
+    if bit(row['AgotaExistPromo']) or (row['PorcDesctoPromo'] != 0 and has_promotion_dates):
         return 'SGA_PRICE_PROMOTION_UNSUPPORTED'
     if row['CalculoPrecio'] not in (FIXED_MARGIN, MAINTAIN_PRICE):
         return 'SGA_PRICE_MODE_UNSUPPORTED'
