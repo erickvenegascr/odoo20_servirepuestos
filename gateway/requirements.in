@@ -4,3 +4,4 @@ gunicorn>=23,<26
 psycopg[binary]>=3.2,<4
 PyMySQL==1.1.2
 requests==2.32.5
+websocket-client==1.9.2
