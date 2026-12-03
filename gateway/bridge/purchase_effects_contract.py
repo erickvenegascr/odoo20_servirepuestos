@@ -39,6 +39,10 @@ PRICE_FIELDS = {
     'article_id', 'level', 'currency', 'unit_price_excluded_tax', 'vat_code',
     'vat_rate', 'document_id',
 }
+PACKED_PRICING_FIELDS = {
+    'unit_cost', 'packed_cost', 'packed_margin_percent', 'unit_extra_margin_percent',
+    'packed_price_excluded_tax',
+}
 FISCAL_FIELDS = {'xml_sha256', 'issued_at', 'physical_receipt_date', 'source_currency',
     'source_exchange_rate', 'exchange_rate', 'payment_terms', 'vat_refund',
     'other_charges', 'lines'}
@@ -127,6 +131,12 @@ def _number(value, *, maximum=MAX_MONEY):
     if not 0 <= value <= maximum:
         _fail('INVALID_PURCHASE_EFFECT_AMOUNT')
     return Decimal(str(value))
+
+
+def _margin(value):
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+        _fail('INVALID_PURCHASE_PRICE_MARGIN')
+    return value
 
 
 def _equal_money(left, right):
@@ -498,8 +508,8 @@ def execution_blockers(payload):
 
 def price(value, *, version=1):
     fields = PRICE_FIELDS | ({'exchange_rate'} if version == 2 else set())
-    if version == 2 and isinstance(value, dict) and 'expected_native_checksum' in value:
-        fields = fields | {'expected_native_checksum'}
+    if version == 2 and isinstance(value, dict):
+        fields |= {'expected_native_checksum', 'packed_margin_percent'} & value.keys()
     _keys(value, fields, 'INVALID_PURCHASE_PRICE_FIELDS')
     _id(value['article_id']); _id(value['level'], MAX_SMALLINT)
     _id(value['document_id']); _currency(value['currency'])
@@ -512,6 +522,8 @@ def price(value, *, version=1):
         _crc(value['currency'], value['exchange_rate'])
         if 'expected_native_checksum' in value:
             _checksum(value['expected_native_checksum'])
+        if 'packed_margin_percent' in value:
+            _margin(value['packed_margin_percent'])
     return copy.deepcopy(value)
 
 
@@ -636,8 +648,9 @@ def _receive_result(operation, result, invoice_binding):
 
 def _price_result(operation, result):
     expected = operation['price']
+    packed = 'packed_margin_percent' in expected
     fields = COMMON | {'status', 'request_checksum', 'price_confirmed', 'effective_price'}
-    if 'expected_native_checksum' in expected or 'native_price' in result:
+    if packed or 'expected_native_checksum' in expected or 'native_price' in result:
         fields |= {'native_price'}
     _keys(result, fields, 'INVALID_NATIVE_PRICE_CONFIRMATION')
     if result['price_confirmed'] is not True:
@@ -650,19 +663,41 @@ def _price_result(operation, result):
         if type(checked[key]) is bool or checked[key] != expected[key]:
             _fail('NATIVE_PRICE_IDENTITY_MISMATCH')
     actual, wanted = (checked['unit_price_excluded_tax'], expected['unit_price_excluded_tax'])
-    matches = (Decimal(str(actual)) == Decimal(str(wanted)) if 'expected_native_checksum' in expected
+    matches = (Decimal(str(actual)) == Decimal(str(wanted)) if packed or 'expected_native_checksum' in expected
                else _equal_money(actual, wanted))
     if not matches:
         _fail('NATIVE_EFFECTIVE_PRICE_MISMATCH')
     if 'native_price' in result:
         native = result['native_price']
-        _keys(native, set(effective) | {'native_checksum', 'publication_supported', 'publication_block_code'},
-              'INVALID_NATIVE_PRICE_READBACK')
+        fields = set(effective) | {'native_checksum', 'publication_supported', 'publication_block_code'}
+        if packed:
+            fields.add('packed_pricing')
+        _keys(native, fields, 'INVALID_NATIVE_PRICE_READBACK')
         _checksum(native['native_checksum'])
         if (native['publication_supported'] is not True or native['publication_block_code'] is not None
                 or any(type(native[key]) is not type(value) or native[key] != value
                        for key, value in effective.items())):
             _fail('NATIVE_PRICE_READBACK_MISMATCH')
+        if packed:
+            _packed_price_result(native['packed_pricing'], expected['packed_margin_percent'])
+
+
+def _packed_price_result(pricing, expected_margin):
+    _keys(pricing, PACKED_PRICING_FIELDS, 'INVALID_NATIVE_PRICE_READBACK')
+    if any(_number(pricing[key]) <= 0 for key in ('unit_cost', 'packed_cost', 'packed_price_excluded_tax')):
+        _fail('NATIVE_PRICE_READBACK_MISMATCH')
+    margin = _margin(pricing['packed_margin_percent'])
+    if (_margin(pricing['unit_extra_margin_percent']) != 0
+            or not _same_packed_margin(margin, expected_margin)):
+        _fail('NATIVE_PRICE_READBACK_MISMATCH')
+
+
+def _same_packed_margin(actual, expected):
+    # SGA stores the margin as FLOAT, so the readback can differ slightly.
+    actual = Decimal(actual) if type(actual) is int else Decimal(str(actual))
+    expected = Decimal(expected) if type(expected) is int else Decimal(str(expected))
+    tolerance = Decimal('0.0000001') * max(1, abs(actual), abs(expected))
+    return abs(actual - expected) <= tolerance
 
 
 def reconcile(payload, result, *, invoice_binding=None, previous_result=None):

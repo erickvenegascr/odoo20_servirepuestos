@@ -1,7 +1,8 @@
 """Read the Normal retail price and bind the native state used for approval."""
 
 from datetime import date, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from math import isfinite
 
 from .catalog_source import CatalogSource, bit, text
 from .purchase_effects_contract import MAX_ID, VAT_RATES, digest
@@ -15,6 +16,7 @@ MAINTAIN_PRICE = 1
 FIXED_MARGIN = 0
 MAINTAIN_PROFILE = 'crc_normal_maintain_retail'
 FIXED_MARGIN_PROFILE = 'crc_normal_fixed_margin_retail'
+PACKED_MARGIN_PROFILE = 'crc_normal_fixed_packed_margin'
 ARTICLE_COLUMNS = ('Articulo', 'Trabajado', 'Retenido', 'MateriaPrima', 'Servicio', 'NumeroUnidades',
                    'CostoUnitDet', 'IVA', 'TipoIVA', 'Exento')
 PRICE_COLUMNS = ('Articulo', 'Nivel', 'PorcGanancia', 'VariacionDet', 'PorcDescto', 'PorcDesctoDet',
@@ -28,7 +30,8 @@ READ_COLUMNS = {'artsservs': set(ARTICLE_COLUMNS), 'artsservsprecios': set(PRICE
 
 
 def valid_scope(scope):
-    if (not isinstance(scope, dict) or set(scope) != {'article_ids', 'level'}
+    if (not isinstance(scope, dict) or set(scope) - {'packed_margin'} != {'article_ids', 'level'}
+            or 'packed_margin' in scope and scope['packed_margin'] is not True
             or type(scope['level']) is not int or scope['level'] != LEVEL):
         return False
     ids = scope['article_ids']
@@ -45,8 +48,9 @@ def native_number(value):
     return Decimal(str(value))
 
 
-def price_query(placeholders):
-    article = ','.join(f'a.{name}' for name in ARTICLE_COLUMNS)
+def price_query(placeholders, *, packed_margin=False):
+    article_columns = (*ARTICLE_COLUMNS, 'CostoUnit') if packed_margin else ARTICLE_COLUMNS
+    article = ','.join(f'a.{name}' for name in article_columns)
     rules = ','.join(f'p.{name}' for name in PRICE_COLUMNS
                      if name not in ('Articulo', 'PGTS', 'PorcGanancia', 'VariacionDet'))
     level = ','.join(f'n.{name}' for name in LEVEL_COLUMNS if name != 'Nivel')
@@ -117,13 +121,42 @@ def net_fixed_margin(row):
     return (cost * (1 + margin)).quantize(CENT, rounding=ROUND_HALF_UP) if cost > 0 else Decimal(0)
 
 
+def rounded_margin_price(cost, margin):
+    if not cost.is_finite() or not margin.is_finite() or not 0 < cost <= MAX_PRICE:
+        return Decimal(0)
+    net = cost * (1 + margin)
+    if not 0 < net <= MAX_PRICE:
+        return Decimal(0)
+    return net.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _packed_pricing(row):
+    try:
+        unit_cost = native_number(row['CostoUnitDet'])
+        packed_cost = native_number(row['CostoUnit'])
+        margin = native_number(row['PorcGanancia'])
+        unit_extra = native_number(row['VariacionDet'])
+        packed_net = rounded_margin_price(packed_cost, margin)
+        if not packed_net or not rounded_margin_price(unit_cost, margin + unit_extra):
+            return None
+    except (KeyError, InvalidOperation):
+        return None
+    result = {
+        'unit_cost': float(unit_cost), 'packed_cost': float(packed_cost),
+        'packed_margin_percent': float(margin * 100),
+        'unit_extra_margin_percent': float(unit_extra * 100),
+        'packed_price_excluded_tax': float(packed_net),
+    }
+    return result if all(map(isfinite, result.values())) else None
+
+
 def _maintained_in_effect(row, net):
     cost = native_number(row['CostoUnitDet'])
     return (row['CalculoPrecio'] == MAINTAIN_PRICE and row['FechaTopePrecio'] is None
             and row['MargenMinDet'] == 0 and 0 < cost <= net)
 
 
-def describe_native_price(source_instance, article, row, *, profile=None):
+def describe_native_price(source_instance, article, row, *, profile=None, packed_margin=False):
     price = {'article_id': article, 'level': LEVEL, 'currency': 'CRC', 'exchange_rate': 1,
              'vat_code': None, 'vat_rate': None, 'unit_price_excluded_tax': None, 'native_checksum': None,
              'publication_supported': False, 'publication_block_code': 'SGA_PRICE_NATIVE_ROW_NOT_FOUND'}
@@ -137,8 +170,21 @@ def describe_native_price(source_instance, article, row, *, profile=None):
     vat_code, rate = compute_vat(row)
     price.update(vat_code=vat_code, vat_rate=rate)
     fixed_margin = row['CalculoPrecio'] == FIXED_MARGIN
-    expected_profile = FIXED_MARGIN_PROFILE if fixed_margin else MAINTAIN_PROFILE
-    net = net_fixed_margin(row) if fixed_margin else net_suggested(row, rate)
+    if packed_margin:
+        if profile != PACKED_MARGIN_PROFILE:
+            price['publication_block_code'] = 'SGA_PRICE_PACKED_MARGIN_PROFILE_REQUIRED'
+            return price
+        if not fixed_margin or row['MargenMin'] != 0:
+            price['publication_block_code'] = 'SGA_PRICE_FIXED_MARGIN_TERMS_UNSUPPORTED'
+            return price
+        packed = _packed_pricing(row)
+        if not packed:
+            price['publication_block_code'] = 'SGA_PRICE_NATIVE_EFFECTIVE_UNAVAILABLE'
+            return price
+        price['packed_pricing'] = packed
+        net = net_fixed_margin(row)
+    else:
+        net = net_fixed_margin(row) if fixed_margin else net_suggested(row, rate)
     if not 0 < net <= MAX_PRICE:
         price['publication_block_code'] = 'SGA_PRICE_NATIVE_EFFECTIVE_UNAVAILABLE'
         return price
@@ -150,7 +196,8 @@ def describe_native_price(source_instance, article, row, *, profile=None):
         price['publication_block_code'] = 'SGA_PRICE_BACKUP_LEVEL_UNSUPPORTED'
     elif fixed_margin and (row['MargenMinDet'] != 0 or row['FechaTopePrecio'] is not None):
         price['publication_block_code'] = 'SGA_PRICE_FIXED_MARGIN_TERMS_UNSUPPORTED'
-    elif profile != expected_profile:
+    elif not packed_margin and profile not in (
+            (FIXED_MARGIN_PROFILE, PACKED_MARGIN_PROFILE) if fixed_margin else (MAINTAIN_PROFILE,)):
         price['publication_block_code'] = ('SGA_PRICE_FIXED_MARGIN_REQUIRES_NATIVE_POLICY' if fixed_margin
                                           else 'BLOCKED_NATIVE_PRICE_NOT_CERTIFIED')
     else:
@@ -159,11 +206,12 @@ def describe_native_price(source_instance, article, row, *, profile=None):
 
 
 class PurchasePriceSource(CatalogSource):
-    def lookup(self, article_ids, level, *, profile=None):
-        rows = self.rows(price_query(','.join(['%s'] * len(article_ids))), (*article_ids, level))
+    def lookup(self, article_ids, level, *, profile=None, packed_margin=False):
+        query = price_query(','.join(['%s'] * len(article_ids)), packed_margin=packed_margin)
+        rows = self.rows(query, (*article_ids, level))
         by_article = {row['Articulo']: row for row in rows}
         if len(rows) != len(by_article) or not set(by_article) <= set(article_ids):
             raise ValueError('SGA Normal retail rows do not have a unique requested identity')
         source = self.config.get('instance') or self.config.get('source_instance')
-        return [describe_native_price(source, article, by_article.get(article), profile=profile)
+        return [describe_native_price(source, article, by_article.get(article), profile=profile, packed_margin=packed_margin)
                 for article in article_ids]

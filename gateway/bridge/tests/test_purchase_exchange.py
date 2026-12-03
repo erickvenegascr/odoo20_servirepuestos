@@ -6,7 +6,8 @@ from django.test import TestCase, SimpleTestCase
 from bridge.models import GatewayInbox
 from bridge.purchase_exchange import PurchaseBridge
 from bridge.purchase_effects_contract import NativeResultUnknown, NativeResultUnverified, digest
-from bridge.tests.test_purchase_effects_contract import receive_request_v2
+from bridge.purchase_price_source import FIXED_MARGIN_PROFILE, PACKED_MARGIN_PROFILE
+from bridge.tests.test_purchase_effects_contract import price_request_v2, receive_request_v2, rehash
 from bridge.tests.test_purchase_receipt_source import scope as receipt_scope
 from bridge.services_exchange import exchange_once
 
@@ -61,6 +62,49 @@ class PurchaseBridgeTests(SimpleTestCase):
         self.factory.return_value.__enter__.side_effect = TimeoutError()
         result = bridge.apply(payload)
         self.assertEqual(('unavailable', 'SGA_PRICE_LOOKUP_UNAVAILABLE'), (result['status'], result['code']))
+
+    def test_packed_price_lookup_is_opt_in_and_preserves_legacy_scope(self):
+        writer = MagicMock(application_id=self.payload['application_id'], source_instance='lab',
+                           profile=FIXED_MARGIN_PROFILE)
+        bridge = PurchaseBridge(self.payload['application_id'], {'instance': 'lab'},
+                                price_factory=self.factory, price_writer=writer)
+        payload = {key: value for key, value in self.payload.items() if key not in {'scope', 'limit'}}
+        scope = {'article_ids': [14], 'level': 1, 'packed_margin': True}
+        payload.update(contract=2, action='price.lookup', scope=scope)
+        for marker in (False, 1, None):
+            result = bridge.apply({**payload, 'scope': {**scope, 'packed_margin': marker}})
+            self.assertEqual('INVALID_NATIVE_PRICE_LOOKUP_SCOPE', result['code'])
+        result = bridge.apply(payload)
+        self.assertEqual(('unavailable', 'SGA_PRICE_PACKED_MARGIN_PROFILE_REQUIRED', scope),
+                         (result['status'], result['code'], result['scope']))
+        self.factory.assert_not_called()
+
+        writer.profile = PACKED_MARGIN_PROFILE
+        self.source.lookup.return_value = [{'article_id': 14}]
+        result = bridge.apply(payload)
+        self.assertEqual(('found', scope), (result['status'], result['scope']))
+        self.source.lookup.assert_called_once_with(**scope, profile=PACKED_MARGIN_PROFILE)
+        legacy_scope = {'article_ids': [14], 'level': 1}
+        self.source.lookup.reset_mock()
+        self.assertEqual('found', bridge.apply({**payload, 'scope': legacy_scope})['status'])
+        self.source.lookup.assert_called_once_with(**legacy_scope, profile=PACKED_MARGIN_PROFILE)
+        writer.apply.assert_not_called()
+
+    def test_packed_price_publication_never_falls_back_to_generic_executor(self):
+        payload = price_request_v2()
+        payload.update(application_id=self.payload['application_id'], source_instance='lab')
+        payload['price']['packed_margin_percent'] = 50
+        rehash(payload)
+        result = self.bridge.apply(payload)
+        self.assertEqual(('blocked', 'SGA_PRICE_REQUEST_PROFILE_UNSUPPORTED', payload['request_checksum']),
+                         (result['status'], result['code'], result['request_checksum']))
+
+        writer = MagicMock(application_id=payload['application_id'], source_instance='lab',
+                           profile=FIXED_MARGIN_PROFILE)
+        bridge = PurchaseBridge(payload['application_id'], {'instance': 'lab'}, price_writer=writer)
+        # Replay of an already recorded UUID is still handled by its native writer.
+        self.assertIs(bridge.apply(payload), writer.apply.return_value)
+        writer.apply.assert_called_once_with(payload)
 
     def test_discovery_validates_scope_before_opening_source_and_returns_a_read_only_result(self):
         scope = {'vendor_code': None, 'vendor_tax_id': None, 'order_id': None, 'article_ids': [7, 19]}

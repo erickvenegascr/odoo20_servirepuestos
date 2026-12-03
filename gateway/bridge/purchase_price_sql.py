@@ -4,6 +4,7 @@ import json
 import re
 from contextlib import closing
 from decimal import ROUND_HALF_UP
+from math import isclose
 
 import pymysql
 
@@ -13,13 +14,14 @@ from .purchase_effects_contract import (
 )
 from .purchase_order_sql import GRANT, RETRYABLE
 from .purchase_price_source import (
-    CENT, FIXED_MARGIN, FIXED_MARGIN_PROFILE, LEVEL, MAINTAIN_PROFILE, MAX_PRICE, READ_COLUMNS,
-    describe_native_price, four, native_number, native_snapshot, price_query,
+    CENT, FIXED_MARGIN, FIXED_MARGIN_PROFILE, LEVEL, MAINTAIN_PROFILE, MAX_PRICE, PACKED_MARGIN_PROFILE, READ_COLUMNS,
+    describe_native_price, four, native_number, native_snapshot, price_query, rounded_margin_price,
 )
 
 
 JOURNAL_TABLE = 'retail_price_application'
 WRITE_COLUMNS = {'PrecioSugeridoDet', 'CambioPrecio', 'Usuario', 'Estacion', 'FechaActualizacion'}
+PACKED_WRITE_COLUMNS = {'PorcGanancia', 'VariacionDet', 'PrecioSugerido', 'PrecioSugeridoDet'}
 
 
 def _status(operation, code):
@@ -53,15 +55,21 @@ class PurchasePriceSql:
                 or not isinstance(config.get('audit_user'), str)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{1,8}', config['audit_user'])
                 or type(config.get('audit_station')) is not int or not 0 <= config['audit_station'] < 255
-                or self.profile not in (MAINTAIN_PROFILE, FIXED_MARGIN_PROFILE)
+                or self.profile not in (MAINTAIN_PROFILE, FIXED_MARGIN_PROFILE, PACKED_MARGIN_PROFILE)
                 or not isinstance(config.get('evidence_reference'), str) or not config['evidence_reference'].strip()):
             raise PurchaseEffectsError('SGA_PRICE_WRITER_CONFIGURATION_INVALID')
         self.journal = f'`{self.integration}`.`{JOURNAL_TABLE}`'
-        self.write_columns = WRITE_COLUMNS | ({'VariacionDet'} if self.profile == FIXED_MARGIN_PROFILE else set())
+        self.read_columns = READ_COLUMNS
+        self.write_columns = WRITE_COLUMNS
+        if self.profile == PACKED_MARGIN_PROFILE:
+            self.read_columns = {**READ_COLUMNS, 'artsservs': READ_COLUMNS['artsservs'] | {'CostoUnit'}}
+            self.write_columns = WRITE_COLUMNS | PACKED_WRITE_COLUMNS
+        elif self.profile == FIXED_MARGIN_PROFILE:
+            self.write_columns = WRITE_COLUMNS | {'VariacionDet'}
 
     def _assert_database(self, cursor):
         expected = {(self.database, table, 'SELECT'): {name.lower() for name in columns}
-                    for table, columns in READ_COLUMNS.items()}
+                    for table, columns in self.read_columns.items()}
         expected[(self.database, 'artsservsprecios', 'UPDATE')] = {name.lower() for name in self.write_columns}
         for privilege in ('SELECT', 'INSERT'):
             expected[(self.integration, JOURNAL_TABLE, privilege)] = set()
@@ -96,7 +104,7 @@ class PurchasePriceSql:
         cursor.execute('SELECT TABLE_SCHEMA,TABLE_NAME,ENGINE FROM information_schema.TABLES '
                        'WHERE TABLE_SCHEMA IN (%s,%s)', (self.database, self.integration))
         engines = {(row['TABLE_SCHEMA'], row['TABLE_NAME']): row['ENGINE'] for row in cursor.fetchall()}
-        required = {(self.database, name) for name in READ_COLUMNS} | {(self.integration, JOURNAL_TABLE)}
+        required = {(self.database, name) for name in self.read_columns} | {(self.integration, JOURNAL_TABLE)}
         if any(engines.get(key) != 'InnoDB' for key in required):
             raise PurchaseEffectsError('SGA_PRICE_WRITER_REQUIRES_INNODB')
 
@@ -125,8 +133,8 @@ class PurchasePriceSql:
         # The next lease must reconcile the same journal receipt.
         raise NativeResultUnverified('SGA_PRICE_WRITER_BUSY')
 
-    def _locked_price(self, cursor, article):
-        cursor.execute(price_query('%s') + ' FOR UPDATE', (article, LEVEL))
+    def _locked_price(self, cursor, article, *, packed_margin=False):
+        cursor.execute(price_query('%s', packed_margin=packed_margin) + ' FOR UPDATE', (article, LEVEL))
         rows = cursor.fetchall()
         if len(rows) > 1 or rows and rows[0]['Articulo'] != article:
             raise PurchaseEffectsError('SGA_PRICE_NATIVE_IDENTITY_AMBIGUOUS')
@@ -161,8 +169,12 @@ class PurchasePriceSql:
 
         price = operation['price']
         article = price['article_id']
-        before = self._locked_price(cursor, article)
-        current = describe_native_price(self.source_instance, article, before, profile=self.profile)
+        packed_margin = 'packed_margin_percent' in price
+        if packed_margin and self.profile != PACKED_MARGIN_PROFILE:
+            return _status(operation, 'SGA_PRICE_REQUEST_PROFILE_UNSUPPORTED')
+        lookup = {'packed_margin': True} if packed_margin else {}
+        before = self._locked_price(cursor, article, **lookup)
+        current = describe_native_price(self.source_instance, article, before, profile=self.profile, **lookup)
         if current['native_checksum'] != price['expected_native_checksum']:
             return _status(operation, 'SGA_PRICE_SOURCE_CHANGED')
         if not current['publication_supported']:
@@ -176,29 +188,28 @@ class PurchasePriceSql:
             return _status(operation, 'SGA_PRICE_NATIVE_ROUNDING_MISMATCH')
         if not fixed_margin and target < cost:
             return _status(operation, 'SGA_PRICE_BELOW_CURRENT_NATIVE_COST')
-        new_native_price = (four(target * (1 + native_number(price['vat_rate']) / 100))
-                            if bit(before['ConImptoDet']) else target)
-        after = before
-        expected_variation = None
-        if fixed_margin and target != native_number(current['unit_price_excluded_tax']):
-            expected_variation = target / cost - 1 - native_number(before['PorcGanancia'])
-        if expected_variation is not None or new_native_price != four(native_number(before['PrecioSugeridoDet'])):
-            variance_assignment = 'VariacionDet=%s,' if expected_variation is not None else ''
-            values = (expected_variation,) if expected_variation is not None else ()
-            cursor.execute(f'UPDATE artsservsprecios SET {variance_assignment}PrecioSugeridoDet=%s,CambioPrecio=TRUE,'
-                           'Usuario=%s,Estacion=%s,FechaActualizacion=NOW() WHERE Articulo=%s AND Nivel=%s',
-                           (*values, new_native_price, self.config['audit_user'], self.config['audit_station'], article, LEVEL))
-            if cursor.rowcount != 1:
-                raise PurchaseEffectsError('SGA_PRICE_NATIVE_WRITE_MISMATCH')
-            after = self._locked_price(cursor, article)
-        confirmed = describe_native_price(self.source_instance, article, after, profile=self.profile)
-        unchanged = set(before) - {'PrecioSugeridoDet', 'FechaActualizacion', 'PriceRevision'}
-        if expected_variation is not None:
-            unchanged.remove('VariacionDet')
+        vat_factor = 1 + native_number(price['vat_rate']) / 100
+        new_native_price = four(target * vat_factor) if bit(before['ConImptoDet']) else target
+        if packed_margin:
+            margin = native_number(price['packed_margin_percent']) / 100
+            packed_net = rounded_margin_price(native_number(before['CostoUnit']), margin)
+            if not packed_net or rounded_margin_price(cost, margin) != target:
+                return _status(operation, 'SGA_PRICE_PACKED_MARGIN_TARGET_MISMATCH')
+            packed_suggestion = four(packed_net * vat_factor) if bit(before['ConImpto']) else packed_net
+            effective_matches = (native_number(current['unit_price_excluded_tax']) == target
+                                 and native_number(current['packed_pricing']['packed_price_excluded_tax']) == packed_net)
+            after = self._write_packed_price(cursor, article, before, margin, packed_suggestion, new_native_price,
+                                             effective_matches=effective_matches)
+            changed_fields = PACKED_WRITE_COLUMNS
+        else:
+            after, changed_fields = self._write_retail_price(cursor, article, before, current, target, new_native_price)
+        confirmed = describe_native_price(self.source_instance, article, after, profile=self.profile, **lookup)
+        unchanged = set(before) - changed_fields - {'FechaActualizacion', 'PriceRevision'}
         if (not confirmed['publication_supported'] or not after
                 or any(after[name] != before[name] for name in unchanged)
                 or four(native_number(after['PrecioSugeridoDet'])) != new_native_price
-                or native_number(confirmed['unit_price_excluded_tax']) != target):
+                or native_number(confirmed['unit_price_excluded_tax']) != target
+                or packed_margin and native_number(confirmed['packed_pricing']['packed_price_excluded_tax']) != packed_net):
             raise PurchaseEffectsError('SGA_PRICE_NATIVE_READBACK_MISMATCH')
         effective = {field: confirmed[field] for field in (
             'article_id', 'level', 'currency', 'exchange_rate', 'vat_code', 'vat_rate', 'unit_price_excluded_tax')}
@@ -214,3 +225,44 @@ class PurchasePriceSql:
         except pymysql.MySQLError:
             raise NativeResultUnverified('SGA_PRICE_NATIVE_COMMIT_UNCONFIRMED') from None
         return result
+
+    def _write_retail_price(self, cursor, article, before, current, target, new_native_price):
+        after = before
+        expected_variation = None
+        changed_fields = {'PrecioSugeridoDet'}
+        if before['CalculoPrecio'] == FIXED_MARGIN and target != native_number(current['unit_price_excluded_tax']):
+            cost = native_number(before['CostoUnitDet'])
+            expected_variation = target / cost - 1 - native_number(before['PorcGanancia'])
+            changed_fields.add('VariacionDet')
+        if expected_variation is not None or new_native_price != four(native_number(before['PrecioSugeridoDet'])):
+            variance_assignment = 'VariacionDet=%s,' if expected_variation is not None else ''
+            values = (expected_variation,) if expected_variation is not None else ()
+            cursor.execute(f'UPDATE artsservsprecios SET {variance_assignment}PrecioSugeridoDet=%s,CambioPrecio=TRUE,'
+                           'Usuario=%s,Estacion=%s,FechaActualizacion=NOW() WHERE Articulo=%s AND Nivel=%s',
+                           (*values, new_native_price, self.config['audit_user'], self.config['audit_station'], article, LEVEL))
+            if cursor.rowcount != 1:
+                raise PurchaseEffectsError('SGA_PRICE_NATIVE_WRITE_MISMATCH')
+            after = self._locked_price(cursor, article)
+        return after, changed_fields
+
+    def _write_packed_price(self, cursor, article, before, margin, packed_suggestion, unit_suggestion, *,
+                            effective_matches):
+        def matches(row):
+            return (row and isclose(float(row['PorcGanancia']), float(margin), rel_tol=1e-7, abs_tol=1e-9)
+                    and row['VariacionDet'] == 0
+                    and four(native_number(row['PrecioSugerido'])) == packed_suggestion
+                    and four(native_number(row['PrecioSugeridoDet'])) == unit_suggestion)
+
+        if effective_matches and matches(before):
+            return before
+        cursor.execute('UPDATE artsservsprecios SET PorcGanancia=%s,VariacionDet=0,'
+                       'PrecioSugerido=%s,PrecioSugeridoDet=%s,CambioPrecio=TRUE,'
+                       'Usuario=%s,Estacion=%s,FechaActualizacion=NOW() WHERE Articulo=%s AND Nivel=%s',
+                       (margin, packed_suggestion, unit_suggestion, self.config['audit_user'],
+                        self.config['audit_station'], article, LEVEL))
+        if cursor.rowcount != 1:
+            raise PurchaseEffectsError('SGA_PRICE_NATIVE_WRITE_MISMATCH')
+        after = self._locked_price(cursor, article, packed_margin=True)
+        if not matches(after):
+            raise PurchaseEffectsError('SGA_PRICE_NATIVE_READBACK_MISMATCH')
+        return after
