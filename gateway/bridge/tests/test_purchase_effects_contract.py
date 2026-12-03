@@ -116,7 +116,7 @@ def native_receive(request):
 def native_price(request):
     return {**common(request), 'status': 'synchronized', 'price_confirmed': True,
             'effective_price': {key: value for key, value in request['price'].items()
-                                if key != 'document_id'}}
+                                if key not in ('document_id', 'expected_native_checksum', 'packed_margin_percent')}}
 
 
 def rehash(request):
@@ -398,6 +398,47 @@ class PurchaseEffectsContractTests(unittest.TestCase):
         request = price_request()
         del request['price']['currency']
         self.assert_bad_request(rehash(request))
+
+    def test_packed_price_requests_require_explicit_finite_margin_under_v2(self):
+        for margin in (50, 0, -5.25):
+            with self.subTest(margin=margin):
+                request = price_request_v2()
+                request['price']['packed_margin_percent'] = margin
+                self.assertEqual(request['price'], contract.request(rehash(request))['price'])
+        for invalid in (None, True, '50', [], float('nan'), float('inf')):
+            request = price_request_v2()
+            request['price']['packed_margin_percent'] = invalid
+            with self.subTest(invalid=invalid):
+                self.assertEqual('INVALID_PURCHASE_PRICE_MARGIN', self.assert_bad_request(request))
+        legacy = price_request()
+        legacy['price']['packed_margin_percent'] = 50
+        self.assertEqual('INVALID_PURCHASE_PRICE_FIELDS', self.assert_bad_request(rehash(legacy)))
+
+    def test_packed_price_confirms_separate_pricing_and_zero_unit_extra(self):
+        request = price_request_v2()
+        request['price'].update(unit_price_excluded_tax=150, expected_native_checksum='a' * 64,
+                                packed_margin_percent=50)
+        result = native_price(rehash(request))
+        packed = {'unit_cost': 100, 'packed_cost': 80, 'packed_margin_percent': 50.0000001,
+                  'unit_extra_margin_percent': 0, 'packed_price_excluded_tax': 120}
+        result['native_price'] = {**result['effective_price'], 'native_checksum': 'b' * 64,
+                                  'publication_supported': True, 'publication_block_code': None,
+                                  'packed_pricing': packed}
+        self.assertEqual(result, contract.reconcile_price(request, result))
+        for name, invalid in (('packed_margin_percent', 25), ('unit_extra_margin_percent', 25),
+                              ('unit_cost', True), ('packed_cost', 0),
+                              ('packed_price_excluded_tax', float('inf'))):
+            changed = copy.deepcopy(result)
+            changed['native_price']['packed_pricing'][name] = invalid
+            with self.subTest(name=name, invalid=invalid):
+                self.assert_unverified(request, changed)
+        changed = copy.deepcopy(result)
+        del changed['native_price']['packed_pricing']
+        self.assert_unverified(request, changed)
+
+        del request['price']['packed_margin_percent']
+        result['request_checksum'] = rehash(request)['request_checksum']
+        self.assert_unverified(request, result)
 
     def test_default_boundary_blocks_without_invoking_executor(self):
         executor = Mock(side_effect=AssertionError('must not execute'))

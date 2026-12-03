@@ -17,11 +17,11 @@ from .purchase_source import PurchaseSource, PurchaseSourceError, valid_discover
 from .purchase_receipt_source import PurchaseReceiptSource, valid_scope as valid_receipt_scope
 from .purchase_replenishment import PurchaseReplenishmentSource, ReplenishmentSourceError
 from .purchase_effects_contract import (
-    COMMON, NativeEffectsBoundary, NativeResultUnverified, PurchaseEffectsError,
+    COMMON, NativeEffectsBoundary, NativeResultUnverified, PurchaseEffectsError, request as validate_effect_request,
 )
 from .purchase_order_contract import validate_order_request, validate_order_result
 from .purchase_order_sql import PurchaseOrderSql
-from .purchase_price_source import PurchasePriceSource, valid_scope as valid_price_scope
+from .purchase_price_source import PACKED_MARGIN_PROFILE, PurchasePriceSource, valid_scope as valid_price_scope
 
 
 ACTIONS = frozenset({'purchase.search', 'purchase.discover', 'purchase.receipt.lookup', 'purchase.upsert',
@@ -142,8 +142,14 @@ class PurchaseBridge:
             try:
                 if action == 'purchase.receive' and self.receipt_writer is not None:
                     return self.receipt_writer.apply(payload)
-                if action == 'price.publish' and self.price_writer is not None:
-                    return self.price_writer.apply(payload)
+                if action == 'price.publish':
+                    price = payload.get('price')
+                    if self.price_writer is None and isinstance(price, dict) and 'packed_margin_percent' in price:
+                        validate_effect_request(payload)
+                        return {**common, 'request_checksum': payload['request_checksum'],
+                                'status': 'blocked', 'code': 'SGA_PRICE_REQUEST_PROFILE_UNSUPPORTED'}
+                    if self.price_writer is not None:
+                        return self.price_writer.apply(payload)
                 return self.effects.apply(payload)
             except NativeResultUnverified:
                 # Could follow a native commit. Retain the original operation
@@ -207,9 +213,12 @@ class PurchaseBridge:
         scope = payload.get('scope')
         if (payload['contract'] != 2 or set(payload) != COMMON | {'scope'} or not valid_price_scope(scope)):
             return {**common, 'status': 'rejected', 'code': 'INVALID_NATIVE_PRICE_LOOKUP_SCOPE'}
+        profile = self.price_writer.profile if self.price_writer else None
+        if scope.get('packed_margin') and profile != PACKED_MARGIN_PROFILE:
+            return {**common, 'scope': scope, 'status': 'unavailable', 'code': 'SGA_PRICE_PACKED_MARGIN_PROFILE_REQUIRED'}
         try:
             with self.price_factory(self.source_config) as source:
-                rows = source.lookup(**scope, profile=self.price_writer.profile if self.price_writer else None)
+                rows = source.lookup(**scope, profile=profile)
         except (ArithmeticError, ValueError, MySQLError, OSError):
             return {**common, 'scope': scope, 'status': 'unavailable', 'code': 'SGA_PRICE_LOOKUP_UNAVAILABLE'}
         return {**common, 'scope': scope, 'status': 'found', 'prices': rows}

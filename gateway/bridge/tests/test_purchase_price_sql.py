@@ -2,14 +2,17 @@ import copy
 import json
 import unittest
 from datetime import date
+from decimal import Decimal
 from unittest.mock import Mock
 
 import pymysql
 
 from bridge.purchase_effects_contract import NativeResultUnverified, PurchaseEffectsError, digest, reconcile_price
-from bridge.purchase_price_source import (FIXED_MARGIN_PROFILE, MAINTAIN_PROFILE, PurchasePriceSource,
-                                          describe_native_price)
-from bridge.purchase_price_sql import PurchasePriceSql
+from bridge.purchase_price_source import (
+    FIXED_MARGIN_PROFILE, MAINTAIN_PROFILE, PACKED_MARGIN_PROFILE, READ_COLUMNS, PurchasePriceSource,
+    describe_native_price,
+)
+from bridge.purchase_price_sql import JOURNAL_TABLE, WRITE_COLUMNS, PurchasePriceSql
 from bridge.tests.test_purchase_effects_contract import APP, SOURCE, price_request_v2
 
 
@@ -150,6 +153,126 @@ class NativePriceTests(unittest.TestCase):
         fixed._locked_price = Mock(side_effect=[row, below_cost])
         self.assertEqual(90, fixed._publish(self.connection, self.cursor, approval(row, 90))['effective_price'][
             'unit_price_excluded_tax'])
+
+    def test_packed_lookup_bind_cost_and_preserve_legacy_shape(self):
+        source = PurchasePriceSource(self.reader)
+        row = native_price_row(CalculoPrecio=0, PorcGanancia=.25, VariacionDet=.25)
+        source.rows = Mock(side_effect=[[row], [{**row, 'CostoUnit': 120}], [{**row, 'CostoUnit': 140}]])
+        legacy, = source.lookup([41], 1, profile=PACKED_MARGIN_PROFILE)
+        first, = source.lookup([41], 1, profile=PACKED_MARGIN_PROFILE, packed_margin=True)
+        second, = source.lookup([41], 1, profile=PACKED_MARGIN_PROFILE, packed_margin=True)
+        self.assertEqual(150, legacy['unit_price_excluded_tax'])
+        self.assertNotIn('packed_pricing', legacy)
+        self.assertEqual(legacy, describe_native_price(SOURCE, 41, row, profile=FIXED_MARGIN_PROFILE))
+        self.assertEqual(first['packed_pricing'], {
+            'unit_cost': 100, 'packed_cost': 120, 'packed_margin_percent': 25,
+            'unit_extra_margin_percent': 25, 'packed_price_excluded_tax': 150,
+        })
+        self.assertTrue(first['publication_supported'])
+        self.assertNotEqual(legacy['native_checksum'], first['native_checksum'])
+        self.assertNotEqual(first['native_checksum'], second['native_checksum'])
+        legacy_sql, packed_sql, _ = [call.args[0] for call in source.rows.call_args_list]
+        self.assertNotIn('a.CostoUnit,', legacy_sql)
+        self.assertIn('a.CostoUnit,', packed_sql)
+
+    def test_packed_price_moves_existing_unit_extra_into_packed_percent_in_one_write(self):
+        writer = PurchasePriceSql({**self.config, 'profile': PACKED_MARGIN_PROFILE}, self.reader, APP)
+        row = native_price_row(CalculoPrecio=0, CostoUnit=120, PorcGanancia=.25, VariacionDet=.25,
+                               PrecioSugerido=169.50, ConImptoDet=b'\0', PrecioSugeridoDet=150)
+        changed = {**row, 'PorcGanancia': .5, 'VariacionDet': 0,
+                   'PrecioSugerido': 203.4, 'PriceRevision': 1234567900}
+        writer._locked_price = Mock(side_effect=[row, changed])
+        operation = approval(row, 150, packed_margin_percent=50)
+        result = writer._publish(self.connection, self.cursor, operation)
+
+        self.assertEqual('synchronized', result['status'])
+        self.assertEqual(150, result['effective_price']['unit_price_excluded_tax'])
+        self.assertNotIn('packed_pricing', result['effective_price'])
+        self.assertEqual(result['native_price']['packed_pricing'], {
+            'unit_cost': 100, 'packed_cost': 120, 'packed_margin_percent': 50,
+            'unit_extra_margin_percent': 0, 'packed_price_excluded_tax': 180,
+        })
+        update, journal = self.cursor.execute.call_args_list[-2:]
+        self.assertIn('SET PorcGanancia=%s,VariacionDet=0,PrecioSugerido=%s,PrecioSugeridoDet=%s', update.args[0])
+        self.assertEqual((Decimal('.5'), Decimal('203.4000'), Decimal('150')), update.args[1][:3])
+        self.assertEqual(120, json.loads(journal.args[1][-2])['native']['CostoUnit'])
+        self.assertTrue(all(call.kwargs == {'packed_margin': True} for call in writer._locked_price.call_args_list))
+
+        self.cursor.fetchone.return_value = {'request_hash': operation['request_checksum'], 'result': json.dumps(result)}
+        self.assertEqual(result, writer._publish(self.connection, self.cursor, operation))
+        statements = [call.args[0] for call in self.cursor.execute.call_args_list]
+        self.assertEqual(1, sum(sql.startswith('UPDATE artsservsprecios') for sql in statements))
+        self.assertEqual(1, sum(sql.startswith('INSERT INTO') for sql in statements))
+        self.connection.commit.assert_called_once()
+
+    def test_packed_price_rejects_wrong_target_and_unit_writer_profile(self):
+        writer = PurchasePriceSql({**self.config, 'profile': PACKED_MARGIN_PROFILE}, self.reader, APP)
+        row = native_price_row(CalculoPrecio=0, CostoUnit=120, PorcGanancia=.25, VariacionDet=.25)
+        writer._locked_price = Mock(return_value=row)
+        operation = approval(row, 149, packed_margin_percent=50)
+        for account, code in ((writer, 'SGA_PRICE_PACKED_MARGIN_TARGET_MISMATCH'),
+                              (self.sql, 'SGA_PRICE_REQUEST_PROFILE_UNSUPPORTED')):
+            with self.subTest(code=code):
+                self.cursor.execute.reset_mock()
+                self.assertEqual(code, account._publish(self.connection, self.cursor, operation)['code'])
+                self.cursor.execute.assert_called_once()
+        self.connection.commit.assert_not_called()
+
+    def test_packed_price_rolls_back_if_readback_does_not_match(self):
+        writer = PurchasePriceSql({**self.config, 'profile': PACKED_MARGIN_PROFILE}, self.reader, APP)
+        row = native_price_row(CalculoPrecio=0, CostoUnit=120, PorcGanancia=.25, VariacionDet=.25)
+        expected = {**row, 'PorcGanancia': .5, 'VariacionDet': 0,
+                    'PrecioSugerido': 203.4, 'PrecioSugeridoDet': 169.5}
+        for drift in ({'VariacionDet': .003}, {'PrecioSugerido': 180}, {'CostoUnit': 121}):
+            with self.subTest(drift=drift):
+                writer._locked_price = Mock(side_effect=[row, {**expected, **drift}])
+                self.cursor.execute.reset_mock()
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_PRICE_NATIVE_READBACK_MISMATCH'):
+                    writer._publish(self.connection, self.cursor, approval(row, 150, packed_margin_percent=50))
+                self.assertFalse(any(call.args[0].startswith('INSERT INTO')
+                                     for call in self.cursor.execute.call_args_list))
+        self.connection.commit.assert_not_called()
+
+    def test_packed_writer_keeps_legacy_changes_and_grant_boundary(self):
+        fixed = PurchasePriceSql({**self.config, 'profile': FIXED_MARGIN_PROFILE}, self.reader, APP)
+        writer = PurchasePriceSql({**self.config, 'profile': PACKED_MARGIN_PROFILE}, self.reader, APP)
+        self.assertEqual(writer.read_columns['artsservs'] - fixed.read_columns['artsservs'], {'CostoUnit'})
+        self.assertEqual(writer.write_columns - fixed.write_columns, {'PorcGanancia', 'PrecioSugerido'})
+        db, schema = 'sgadata', 'sga_price_lab'
+        for account, packed_grants, expected_error in (
+                (writer, True, None), (fixed, False, None), (fixed, True, 'ACCOUNT_TOO_BROAD'),
+                (writer, False, 'GRANTS_INVALID')):
+            with self.subTest(profile=account.profile, packed_grants=packed_grants):
+                columns = {table: set(fields) for table, fields in READ_COLUMNS.items()}
+                writes = WRITE_COLUMNS | {'VariacionDet'}
+                if packed_grants:
+                    columns['artsservs'].add('CostoUnit')
+                    writes |= {'PorcGanancia', 'PrecioSugerido'}
+                grants = [{'grant': f"GRANT SELECT ({', '.join(sorted(fields))}) ON `{db}`.`{table}` TO lab"}
+                          for table, fields in columns.items()]
+                grants.extend((
+                    {'grant': f"GRANT UPDATE ({', '.join(sorted(writes))}) ON `{db}`.`artsservsprecios` TO lab"},
+                    {'grant': f'GRANT SELECT, INSERT ON `{schema}`.`{JOURNAL_TABLE}` TO lab'},
+                ))
+                engines = [{'TABLE_SCHEMA': db, 'TABLE_NAME': table, 'ENGINE': 'InnoDB'} for table in columns]
+                engines.append({'TABLE_SCHEMA': schema, 'TABLE_NAME': JOURNAL_TABLE, 'ENGINE': 'InnoDB'})
+                self.cursor.fetchall.side_effect = [grants, engines]
+                self.cursor.fetchone.return_value = {'db': db, 'socket': None}
+                if expected_error:
+                    with self.assertRaisesRegex(PurchaseEffectsError, expected_error):
+                        account._assert_database(self.cursor)
+                else:
+                    account._assert_database(self.cursor)
+
+        self.cursor.fetchone.return_value = None
+        row = native_price_row(CalculoPrecio=0)
+        changed = {**row, 'VariacionDet': .0312, 'PrecioSugeridoDet': 169.6356}
+        writer._locked_price = Mock(side_effect=[row, changed])
+        result = writer._publish(self.connection, self.cursor, approval(row, 150.12))
+        self.assertEqual('synchronized', result['status'])
+        self.assertNotIn('packed_pricing', result['native_price'])
+        self.assertIn('SET VariacionDet=%s,PrecioSugeridoDet=%s', self.cursor.execute.call_args_list[-2].args[0])
+        self.assertTrue(all(not call.kwargs for call in writer._locked_price.call_args_list))
 
     def test_exact_native_readback_and_idempotent_replay(self):
         row = native_price_row()

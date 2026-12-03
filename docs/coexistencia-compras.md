@@ -193,6 +193,23 @@ los `SELECT` por columna declarados en `purchase_price_source.py`, `UPDATE`
 por columna en `artsservsprecios` y `SELECT`/`INSERT` del diario
 `retail_price_application` para registrar una sola confirmación por operación.
 
+El perfil opcional `crc_normal_fixed_packed_margin` acepta una consulta
+`price.lookup` con `packed_margin: true` y una aprobación `price.publish` con
+`packed_margin_percent` explícito. Conserva el modo fijo y asigna la utilidad a
+`PorcGanancia` con `VariacionDet=0`. Calcula los sugeridos de empaque y detalle
+con sus costos nativos `CostoUnit` y `CostoUnitDet` y sus indicadores de IVA
+respectivos. La consulta y la confirmación exponen ambos costos y el margen
+efectivo. Los envíos de precio directo conservan el contrato previo.
+
+Despliegue coordinado. Actualice primero el gateway con la configuración
+anterior y compruebe que las publicaciones existentes funcionan. Cambie
+juntos el perfil y sus permisos exactos, agregando `SELECT (CostoUnit)` en
+`artsservs` y `UPDATE (PorcGanancia, PrecioSugerido)` en `artsservsprecios`
+a los permisos del perfil fijo de detalle. Verifique el nuevo perfil y
+habilite al final la opción correspondiente de FiscalBot. Para volver al
+perfil anterior, desactive primero la opción de FiscalBot, concilie las
+solicitudes pendientes y restablezca juntos el perfil y sus permisos previos.
+
 La transacción nativa deberá deduplicar por operación y factura, asignar consecutivos
 con el mecanismo SGA, guardar recibo/CxP, modificar existencias y valoración,
 actualizar agregados/saldos de OC y verificar el commit. La confirmación tendrá
