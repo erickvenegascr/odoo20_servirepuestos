@@ -50,10 +50,10 @@ class PurchaseReceiptSource(CatalogSource):
         transactional = {row['TABLE_NAME'].lower() for row in engines if row['ENGINE'] == 'InnoDB'}
         return transactional == self.snapshot_tables
 
-    def lookup(self, *, vendor_code, invoice_number, warehouse, order_id):
+    def lookup(self, *, vendor_code, invoice_number, warehouse, order_id, orderless=False):
         scope = {'vendor_code': vendor_code, 'invoice_number': invoice_number,
                  'warehouse': warehouse, 'order_id': order_id}
-        if not valid_scope(scope):
+        if not valid_scope(scope) or orderless and order_id is not None:
             raise ValueError('Invalid purchase receipt scope')
         result = {'source_instance': self.config.get('instance') or self.config.get('source_instance'),
                   'scope': scope}
@@ -73,21 +73,26 @@ class PurchaseReceiptSource(CatalogSource):
         if len(headers) > MAX_RECEIPTS:
             return {**result, 'status': 'conflict', 'code': 'SGA_RECEIPT_LOOKUP_TOO_BROAD'}
         try:
-            actual_order, receipts = self._evidence(headers, scope)
+            actual_order, receipts = self._evidence(headers, scope, orderless=orderless)
         except ReceiptConflict as exc:
             return {**result, 'status': 'conflict', 'code': exc.code}
         result.update(status='found', order_id=actual_order, receipts=receipts)
         result['checksum'] = _digest(result)
         return result
 
-    def _evidence(self, headers, scope):
+    def _evidence(self, headers, scope, *, orderless=False):
         receipt_by_id = {}
         order_ids = set()
         for row in headers:
             receipt_id = _integer(row['Recibo'], minimum=1)
             # Verify the exact reference even on a case-insensitive SQL collation.
             if (row['Factura'] != scope['invoice_number'] or text(row['Proveedor']) != scope['vendor_code']
-                    or text(row['OrderVendor']) != scope['vendor_code'] or row['Bodega'] != scope['warehouse']
+                    or row['Bodega'] != scope['warehouse']):
+                raise ReceiptConflict('SGA_RECEIPT_SCOPE_CONFLICT')
+            if orderless:
+                if row['Pedido'] is not None:
+                    raise ReceiptConflict('SGA_RECEIPT_SCOPE_CONFLICT')
+            elif (text(row['OrderVendor']) != scope['vendor_code']
                     or type(row['Pedido']) is not int or not 1 <= row['Pedido'] <= MAX_ID
                     or scope['order_id'] is not None and row['Pedido'] != scope['order_id']):
                 raise ReceiptConflict('SGA_RECEIPT_SCOPE_CONFLICT')
@@ -127,7 +132,7 @@ class PurchaseReceiptSource(CatalogSource):
             if line_key in line_keys:
                 raise ReceiptConflict('SGA_RECEIPT_LINE_IDENTITY_CONFLICT')
             line_keys.add(line_key)
-            if line['applied']:
+            if not orderless and line['applied']:
                 key = tuple(line['order_line_key'])
                 applied[key] += line['quantity']
                 if applied[key] > line['order_received']:
@@ -153,8 +158,8 @@ def _receipt_line(row, order_id):
     multiplier = unit_factor if wholesale else 1
     quantity = _integer(row['CantRecibida'], minimum=0)
     quantity_base = _integer(quantity * multiplier, minimum=0)
-    ordered = _integer(row['CantPedida'], minimum=0)
-    order_received = _integer(row['OrderReceived'], minimum=0)
+    ordered = _integer(row['CantPedida'], minimum=0) if order_id is not None else 0
+    order_received = _integer(row['OrderReceived'], minimum=0) if order_id is not None else 0
     if order_received > ordered:
         raise ReceiptConflict('SGA_RECEIPT_ORDER_BALANCE_CONFLICT')
     cost = _money(row['CostoUnit'])
@@ -169,4 +174,4 @@ def _receipt_line(row, order_id):
             'received': received, 'updated': updated, 'not_received': not_received,
             'applied': received and updated and not not_received and quantity > 0,
             'ordered': ordered, 'order_received': order_received, 'remaining': ordered - order_received,
-            'saldada': _bit(row['Saldada'])}
+            'saldada': _bit(row['Saldada']) if order_id is not None else False}

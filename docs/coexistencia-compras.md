@@ -226,3 +226,15 @@ CRC como si fueran USD ni se modifica la contabilidad desde este ejemplo. La
 lectura de OC es independiente de habilitar los efectos financieros. No se ha
 añadido un escritor SQL/Jet ni el barrido continuo de órdenes, y `enabled=false`
 sigue siendo el estado de despliegue de referencia.
+
+## Recepción contra factura
+
+Con `invoice_receipt_enabled` activo en el escritor
+certificado y la opción equivalente en FiscalBot, el contrato de factura deja
+`order_id` y `order_checksum` en null. Cada línea identifica su artículo y
+presentación con un primer elemento null en `order_line_key`. Si se informa
+`comparison_order_id`, SGA verifica que exista, corresponda al proveedor y tenga
+saldadas las líneas vigentes con cantidad pedida. Puede haber diferencia entre lo pedido y lo recibido.
+El recibo conserva `Pedido=null`. La OC opcional y sus cantidades pendientes se
+usan para consulta y no reciben escrituras. El diario, el inventario, el costo y
+la CxP se confirman en la misma transacción certificada.
