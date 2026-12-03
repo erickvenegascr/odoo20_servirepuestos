@@ -176,10 +176,11 @@ class ReceiptQueryFixtureTests(TestCase):
                 (102, '019', '00100001010000240000', 1, 42, '2026-11-19 08:30:00', 1, 0, 0),
                 (103, '020', '00100001010000240000', 1, 77, '2026-11-19 08:30:00', 1, 0, 0),
                 (104, '019', '100001010000240000', 1, 42, '2026-11-19 08:30:00', 1, 0, 0),
-                (105, '019', 'Case-Number', 1, 42, '2026-11-19 08:30:00', 1, 0, 0);
+                (105, '019', 'Case-Number', 1, 42, '2026-11-19 08:30:00', 1, 0, 0),
+                (106, '019', '00100001010000240001', 1, NULL, '2026-11-20 08:30:00', 1, 0, 0);
             INSERT INTO recibosart VALUES (101, 0, 7, 1, 14545.0501, 1, 1, 0),
                 (102, 0, 7, 3, 14545.0501, 1, 1, 0), (103, 0, 7, 1, 14545.0501, 1, 1, 0),
-                (105, 0, 7, 1, 14545.0501, 1, 1, 0);
+                (105, 0, 7, 1, 14545.0501, 1, 1, 0), (106, 0, 7, 2, 14545.0501, 1, 1, 0);
         """)
         db.executemany('INSERT INTO information_schema.TABLES VALUES (?, ?, ?)',
                        [('fixture', name, 'InnoDB') for name in RECEIPT_TABLES])
@@ -194,3 +195,11 @@ class ReceiptQueryFixtureTests(TestCase):
         self.assertEqual('SGA_RECEIPT_SCOPE_CONFLICT',
                          source.lookup(**scope(invoice_number='case-number'))['code'])
         self.assertEqual('SGA_RECEIPT_SCOPE_CONFLICT', source.lookup(**scope(warehouse=2))['code'])
+
+        invoice_scope = scope(invoice_number='00100001010000240001', order_id=None)
+        direct = source.lookup(**invoice_scope, orderless=True)
+        self.assertEqual(('found', None), (direct['status'], direct['order_id']))
+        stock_line, = direct['receipts'][0]['lines']
+        self.assertEqual(([None, False, 7], 2, True),
+                         (stock_line['order_line_key'], stock_line['quantity_base'], stock_line['applied']))
+        self.assertEqual('SGA_RECEIPT_SCOPE_CONFLICT', source.lookup(**invoice_scope)['code'])

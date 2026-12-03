@@ -28,7 +28,7 @@ class PurchaseCreditReceiptSource(PurchaseReceiptSource):
             raise PurchaseEffectsError('SGA_CREDIT_RECEIPT_SPLIT_LINES_UNSUPPORTED')
 
         scope = {key: receipt[key] for key in SCOPE_FIELDS}
-        lookup = self.lookup(**scope)
+        lookup = self.lookup(**scope, orderless=True) if receipt['order_id'] is None else self.lookup(**scope)
         result = {'scope': scope, 'source_instance': source_instance,
                   'operation_id': operation['operation_id'], 'application_id': operation['application_id'],
                   'request_checksum': operation['request_checksum']}

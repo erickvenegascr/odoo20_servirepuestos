@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "invoice_receipt_enabled": false,
   "profile": "crc_iva13_credit_factor_one",
   "evidence_reference": "",
   "application_id": "00000000-0000-0000-0000-000000000001",

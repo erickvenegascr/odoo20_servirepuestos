@@ -94,6 +94,21 @@ class PurchaseCreditReceiptTests(TestCase):
         self.assertNotIn('stock_confirmed', result)
         self.assertIn('BLOCKED_PURCHASE_CREDIT_NOT_CERTIFIED', contract.execution_blockers(self.payload))
 
+    def test_invoice_receipt_proves_stock_lines_and_payable_with_null_order(self):
+        receipt = self.payload['receipt']
+        receipt.update(order_id=None, order_checksum=None, comparison_order_id=55)
+        receipt['lines'][0]['order_line_key'][0] = None
+        self.receipts[0].update(Pedido=None, OrderVendor=None)
+        self.lines[0].update(OrderId=None, CantPedida=None, OrderReceived=None, Saldada=None)
+
+        result = self.source().verify(rehash(self.payload))
+        self.assertEqual(('matched', 101), (result['status'], result['receipt_id']))
+        self.assertEqual(226, result['payable']['total'])
+
+        self.receipts[0].update(Pedido=55, OrderVendor=receipt['vendor_code'])
+        result = self.source().verify(self.payload)
+        self.assertEqual(('conflict', 'SGA_RECEIPT_SCOPE_CONFLICT'), (result['status'], result['code']))
+
     def test_missing_receipt_is_absence_only_when_payable_is_also_absent(self):
         self.receipts.clear()
         self.assertEqual('SGA_CREDIT_RECEIPT_PARTIAL_OR_MULTIPLE', self.source().verify(self.payload)['code'])

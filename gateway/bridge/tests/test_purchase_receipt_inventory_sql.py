@@ -15,8 +15,8 @@ SCOPE = {'order_id': ORDER, 'vendor_code': '318', 'warehouse': 1,
 PRICE_LEVEL = [{'Nivel': 1, 'TipoCambio': 1.0, 'EnDolares': b'\x00'}]
 
 
-def allocation(article, quantity, cost, *, bulk=True):
-    return {'order_line_key': [ORDER, bulk, article], 'article_id': article, 'por_mayor': bulk,
+def allocation(article, quantity, cost, *, bulk=True, order_id=ORDER):
+    return {'order_line_key': [order_id, bulk, article], 'article_id': article, 'por_mayor': bulk,
             'quantity': quantity, 'quantity_base': quantity, 'unit_factor': 1, 'unit_cost': cost,
             'unit_cost_base': cost}
 
@@ -35,17 +35,28 @@ def stock(article, ordered, quantity, cost):
             'FechaUltIngreso': None, 'SupplierLastPurchase': None, 'CatalogLastPurchase': None}
 
 
-def applied(row, quantity, cost):
+def invoice_stock(article, quantity, cost):
+    row = stock(article, 0, quantity, cost)
+    return {key: value for key, value in row.items() if key not in {
+        'OrderVendor', 'PorMayor', 'Articulo', 'Ordered', 'OrderReceived', 'Saldada', 'OrderConsignment',
+    }}
+
+
+def applied(row, quantity, cost, *, ordered=True):
     result = {
-        **row, 'OrderReceived': quantity, 'Saldada': bytes([quantity == row['Ordered']]),
+        **row,
         'CantDisponible': row['CantDisponible'] + quantity, 'Cant': row['Cant'] + quantity,
-        'GlobalOrdered': row['GlobalOrdered'] - quantity, 'SupplierOrdered': row['SupplierOrdered'] - quantity,
         'CostoUnit': Decimal(cost), 'CostoUnitDet': Decimal(cost),
         'FechaUltIngreso': PHYSICAL_RECEIPT, 'SupplierLastPurchase': PHYSICAL_RECEIPT,
         'SupplierLastQty': quantity, 'CatalogLastPurchase': PHYSICAL_RECEIPT,
         'CatalogLastQty': quantity, 'UltProveedor': SCOPE['vendor_code'],
     }
-    for prefix in ('Order', 'Catalog', 'Warehouse', 'Supplier'):
+    prefixes = ('Catalog', 'Warehouse', 'Supplier')
+    if ordered:
+        result.update({'OrderReceived': quantity, 'Saldada': bytes([quantity == row['Ordered']]),
+                       'GlobalOrdered': row['GlobalOrdered'] - quantity, 'SupplierOrdered': row['SupplierOrdered'] - quantity})
+        prefixes += ('Order',)
+    for prefix in prefixes:
         result.update({prefix + 'User': ACTOR['audit_user'], prefix + 'Station': ACTOR['audit_station'],
                        prefix + 'Updated': ACTOR['applied_at']})
     return result
@@ -63,6 +74,71 @@ def cursor_with_history(before, after, costs):
 
 
 class PurchaseReceiptInventoryTest(TestCase):
+    def test_invoice_receipt_scopes_stock_and_does_not_update_order_counters(self):
+        first = dict(invoice_stock(498, 3, '10'), Cant=2, GlobalOrdered=7, SupplierOrdered=12)
+        second = invoice_stock(3674, 2, '15')
+        receipt = {**SCOPE, 'order_id': None, 'lines': [allocation(3674, 1, 15, order_id=None),
+                                                       allocation(498, 2, 15, order_id=None)]}
+        after = [applied(first, 2, '12', ordered=False), applied(second, 1, '15', ordered=False)]
+        cursor = cursor_with_history([first, second], after, ['12'])
+        plan = lock_receipt_inventory(cursor, receipt)
+        self.assertTrue({'GlobalOrdered', 'SupplierOrdered', 'OrderReceived', 'Saldada'}.isdisjoint(plan[1][(None, True, 498)]))
+        self.assertEqual(apply_receipt_inventory(cursor, receipt, plan, **ACTOR),
+                         {(None, True, 498): Decimal('12'), (None, True, 3674): Decimal('15')})
+
+        calls = [call.args for call in cursor.execute.call_args_list]
+        lock, params = calls[0]
+        self.assertIn('FROM artsservs a', lock)
+        self.assertIn('b.Bodega=%s', lock)
+        self.assertIn('ap.Proveedor=%s', lock)
+        self.assertTrue(lock.endswith('ORDER BY a.Articulo LIMIT %s FOR UPDATE'))
+        self.assertEqual(params, (1, '318', 498, 3674, 3))
+        self.assertEqual(calls[-1], calls[0])
+        self.assertFalse(any('pedidos' in sql for sql, _params in calls))
+        writes = [(sql, args) for sql, args in calls if sql.startswith('UPDATE')]
+        self.assertEqual(len(writes), 6)
+        self.assertFalse(any('CantPedida' in sql for sql, _args in writes))
+        self.assertEqual([sql.split()[1] for sql, _args in writes], ['artsservs', 'articulosbodegas', 'articulosproveedor'] * 2)
+        self.assertEqual(writes[0][1][:6], (5, Decimal('12'), Decimal('12'), PHYSICAL_RECEIPT, 2, '318'))
+        self.assertEqual(writes[1][1][:2], (4, PHYSICAL_RECEIPT))
+        self.assertEqual(writes[2][1][:2], (PHYSICAL_RECEIPT, 2))
+        history = [args for sql, args in calls if sql.startswith('INSERT INTO artsservsprecioshi')]
+        self.assertEqual([(args[0], args[1], args[-1]) for args in history], [(datetime(2026, 11, 21), Decimal('12'), 498)])
+
+    def test_invoice_receipt_rejects_duplicate_articles_and_order_line_keys_before_lock(self):
+        line = allocation(498, 2, 15, order_id=None)
+        duplicate = [line, {**line, 'quantity': 3}]
+        for lines in (duplicate, [dict(line, order_line_key=[ORDER, True, 498])],
+                      [dict(line, order_line_key=[None, 1, 498])],
+                      [allocation(498, 2, 15, bulk=False, order_id=None)]):
+            with self.subTest(lines=lines):
+                cursor = Mock()
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_INVENTORY_ALLOCATION_MISMATCH'):
+                    lock_receipt_inventory(cursor, {**SCOPE, 'order_id': None, 'lines': lines})
+                cursor.execute.assert_not_called()
+
+    def test_invoice_receipt_requires_catalog_warehouse_and_supplier_rows(self):
+        before = invoice_stock(498, 3, '10')
+        receipt = {**SCOPE, 'order_id': None, 'lines': [allocation(498, 2, 10, order_id=None)]}
+        for rows in ([], [dict(before, WarehouseArticle=None)], [dict(before, SupplierArticle=None)]):
+            with self.subTest(rows=rows):
+                cursor = Mock()
+                cursor.fetchall.return_value = rows
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING'):
+                    lock_receipt_inventory(cursor, receipt)
+                self.assertEqual(cursor.execute.call_count, 1)
+
+    def test_invoice_receipt_readback_rejects_changed_pending_counters(self):
+        before = invoice_stock(498, 3, '10')
+        receipt = {**SCOPE, 'order_id': None, 'lines': [allocation(498, 2, 10, order_id=None)]}
+        after = applied(before, 2, '10', ordered=False)
+        for field in ('GlobalOrdered', 'GlobalOrderedDetail', 'SupplierOrdered', 'SupplierOrderedDetail'):
+            with self.subTest(field=field):
+                cursor = cursor_with_history([before], [{**after, field: after[field] - 1}], [])
+                plan = lock_receipt_inventory(cursor, receipt)
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_INVENTORY_READBACK_MISMATCH'):
+                    apply_receipt_inventory(cursor, receipt, plan, **ACTOR)
+
     def test_56632_applies_33_units_and_keeps_untouched_32_pending(self):
         first = stock(498, 15, 3, '1370.0001')
         second = stock(3674, 6, 1, '2065.0947')

@@ -164,8 +164,22 @@ def _order_key(value, order_id=None):
     return value
 
 
+def _receipt_line_key(value, order_id):
+    if order_id is not None:
+        return _order_key(value, order_id)
+    if (not isinstance(value, list) or len(value) != 3 or value[0] is not None
+            or type(value[1]) is not bool):
+        _fail('INVALID_PURCHASE_ORDER_LINE_KEY')
+    _id(value[2])
+    return value
+
+
 def receipt(value, *, version=1):
-    _keys(value, RECEIPT_FIELDS | ({'fiscal'} if version == 2 else set()), 'INVALID_PURCHASE_RECEIPT_FIELDS')
+    orderless = version == 2 and isinstance(value, dict) and 'comparison_order_id' in value
+    fields = RECEIPT_FIELDS | ({'fiscal'} if version == 2 else set())
+    if orderless:
+        fields |= {'comparison_order_id'}
+    _keys(value, fields, 'INVALID_PURCHASE_RECEIPT_FIELDS')
     _text(value['invoice_key'], 128, 'INVALID_PURCHASE_INVOICE_KEY')
     _text(value['invoice_number'], 20, 'PURCHASE_INVOICE_NUMBER_EXCEEDS_SGA_FORMAT')
     _text(value['invoice_date'], 10, 'INVALID_PURCHASE_INVOICE_DATE')
@@ -175,9 +189,17 @@ def receipt(value, *, version=1):
         date.fromisoformat(value['invoice_date'])
     except ValueError:
         _fail('INVALID_PURCHASE_INVOICE_DATE')
-    _id(value['document_id']); _id(value['order_id'])
+    _id(value['document_id'])
     _id(value['warehouse'], MAX_SMALLINT, 0)
-    _vendor(value['vendor_code']); _currency(value['currency']); _checksum(value['order_checksum'])
+    _vendor(value['vendor_code']); _currency(value['currency'])
+    if orderless:
+        if value['order_id'] is not None or value['order_checksum'] is not None:
+            _fail('PURCHASE_RECEIPT_ORDER_IDENTITY_MISMATCH')
+        if value['comparison_order_id'] is not None:
+            _id(value['comparison_order_id'])
+    else:
+        _id(value['order_id'])
+        _checksum(value['order_checksum'])
     totals = value['totals']
     _keys(totals, {'untaxed', 'tax', 'total'}, 'INVALID_PURCHASE_INVOICE_TOTALS')
     amounts = {key: _number(amount) for key, amount in totals.items()}
@@ -195,7 +217,7 @@ def receipt(value, *, version=1):
             _fail('DUPLICATE_PURCHASE_ALLOCATION')
         seen.add(allocation)
         _id(line['xml_line_id']); _id(line['article_id'])
-        key = _order_key(line['order_line_key'], value['order_id'])
+        key = _receipt_line_key(line['order_line_key'], value['order_id'])
         if type(line['por_mayor']) is not bool or key[1] != line['por_mayor'] or key[2] != line['article_id']:
             _fail('PURCHASE_RECEIPT_LINE_IDENTITY_MISMATCH')
         factor = _id(line['unit_factor'], MAX_SMALLINT)
@@ -472,7 +494,11 @@ def execution_blockers(payload):
         return ['BLOCKED_PURCHASE_FISCAL_V2_REQUIRED']
     if operation['action'] == 'price.publish':
         return []
-    value = operation['receipt']['fiscal']; blockers = []
+    receipt_value = operation['receipt']
+    value = receipt_value['fiscal']
+    blockers = []
+    if 'comparison_order_id' in receipt_value:
+        blockers.append('BLOCKED_SGA_INVOICE_RECEIPT_WRITER_REQUIRED')
     if value['other_charges'] or value['vat_refund']:
         blockers.append('BLOCKED_PURCHASE_CHARGES_REFUND_NOT_CERTIFIED')
     if value['payment_terms']['condition_code'] != '01':
@@ -571,16 +597,27 @@ def _receive_result(operation, result, invoice_binding):
     }
     if operation['contract'] == 2:
         required |= {'fiscal_checksum', 'fiscal_confirmed', 'physical_receipt_date'}
+    expected = operation['receipt']
+    orderless = 'comparison_order_id' in expected
+    if orderless:
+        required |= {'comparison_order_id'}
     _keys(result, required, 'INVALID_PURCHASE_RECEIPT_CONFIRMATION')
-    for flag in ('stock_confirmed', 'valuation_confirmed', 'ap_confirmed', 'order_verified'):
+    for flag in ('stock_confirmed', 'valuation_confirmed', 'ap_confirmed'):
         if result[flag] is not True:
             _fail('PURCHASE_RECEIPT_NATIVE_EFFECT_UNCONFIRMED')
-    expected = operation['receipt']
+    expected_order_verified = not orderless
+    if result['order_verified'] is not expected_order_verified:
+        _fail('PURCHASE_RECEIPT_NATIVE_EFFECT_UNCONFIRMED')
+    if orderless:
+        comparison = expected['comparison_order_id']
+        if (type(result['comparison_order_id']) is not type(comparison)
+                or result['comparison_order_id'] != comparison):
+            _fail('PURCHASE_RECEIPT_ORDER_IDENTITY_MISMATCH')
     if operation['contract'] == 2:
         if (result['fiscal_confirmed'] is not True or result['fiscal_checksum'] != digest(expected['fiscal'])
                 or result['physical_receipt_date'] != expected['fiscal']['physical_receipt_date']):
             _fail('PURCHASE_RECEIPT_FISCAL_EFFECT_UNCONFIRMED')
-    if type(result['order_id']) is not int or result['order_id'] != expected['order_id']:
+    if type(result['order_id']) is not type(expected['order_id']) or result['order_id'] != expected['order_id']:
         _fail('PURCHASE_RECEIPT_ORDER_IDENTITY_MISMATCH')
     receipt_ids = result['receipt_ids']
     if not isinstance(receipt_ids, list) or not 1 <= len(receipt_ids) <= MAX_LINES:
@@ -609,7 +646,7 @@ def _receive_result(operation, result, invoice_binding):
         if not isinstance(allocation, str) or allocation not in expected_lines or allocation in observed:
             _fail('PURCHASE_RECEIPT_ALLOCATION_IDENTITY_MISMATCH')
         observed.add(allocation); wanted = expected_lines[allocation]
-        _order_key(line['order_line_key'], expected['order_id'])
+        _receipt_line_key(line['order_line_key'], expected['order_id'])
         _id(line['xml_line_id']); _id(line['article_id'])
         if type(line['por_mayor']) is not bool:
             _fail('PURCHASE_RECEIPT_CONFIRMED_LINE_MISMATCH')

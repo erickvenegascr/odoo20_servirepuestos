@@ -22,11 +22,7 @@ INVENTORY_WRITE_COLUMNS = {
                                     'VariacionDet', 'PorcGanancia', 'TipoCambio'} | AUDIT_COLUMNS,
 }
 
-LOCK_ORDER = (
-    'SELECT p.Proveedor AS OrderVendor,pa.PorMayor,pa.Articulo,'
-    'pa.CantPedida AS Ordered,pa.CantRecibida AS OrderReceived,pa.Saldada,'
-    'pa.Consignacion AS OrderConsignment,pa.UltCostoCotizado,'
-    'pa.Usuario AS OrderUser,pa.Estacion AS OrderStation,pa.FechaActualizacion AS OrderUpdated,pa.PGTS AS OrderTS,'
+STOCK_COLUMNS = (
     'a.Articulo AS CatalogArticle,a.NumeroUnidades,a.CantDisponible,a.CantDisponibleDet,'
     'a.CostoUnit,a.CostoUnitDet,a.CantPedida AS GlobalOrdered,a.CantPedidaDet AS GlobalOrderedDetail,'
     'a.Trabajado,a.Servicio,a.Combo,a.PorLote,a.Consignacion AS CatalogConsignment,'
@@ -42,6 +38,13 @@ LOCK_ORDER = (
     'ap.PrecioCotizDol AS SupplierQuoteUSD,ap.PrecioCotizDolDet AS SupplierQuoteDetailUSD,'
     'ap.Usuario AS SupplierUser,ap.Estacion AS SupplierStation,ap.FechaActualizacion AS SupplierUpdated,'
     'ap.PGTS AS SupplierTS '
+)
+LOCK_ORDER = (
+    'SELECT p.Proveedor AS OrderVendor,pa.PorMayor,pa.Articulo,'
+    'pa.CantPedida AS Ordered,pa.CantRecibida AS OrderReceived,pa.Saldada,'
+    'pa.Consignacion AS OrderConsignment,pa.UltCostoCotizado,'
+    'pa.Usuario AS OrderUser,pa.Estacion AS OrderStation,pa.FechaActualizacion AS OrderUpdated,pa.PGTS AS OrderTS,'
+    f'{STOCK_COLUMNS}'
     'FROM pedidos p JOIN pedidosarticulos pa ON pa.Pedido=p.Pedido '
     'LEFT JOIN artsservs a ON a.Articulo=pa.Articulo '
     'LEFT JOIN articulosbodegas b ON b.Articulo=pa.Articulo AND b.Bodega=%s '
@@ -65,6 +68,33 @@ def _order_rows(cursor, receipt):
     return keyed
 
 
+def _inventory_rows(cursor, receipt):
+    if receipt['order_id'] is not None:
+        return _order_rows(cursor, receipt)
+
+    lines = receipt['lines']
+    articles = {line['article_id'] for line in lines}
+    if (not 1 <= len(lines) <= MAX_LINES or len(articles) != len(lines)
+            or any(type(article) is not int or not 1 <= article <= MAX_ID for article in articles)
+            or any(line['por_mayor'] is not True or tuple(line['order_line_key']) != (None, True, line['article_id'])
+                   or line['order_line_key'][1] is not True
+                   for line in lines)):
+        raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ALLOCATION_MISMATCH')
+    placeholders = ','.join(['%s'] * len(articles))
+    cursor.execute(
+        f'SELECT {STOCK_COLUMNS}FROM artsservs a '
+        'LEFT JOIN articulosbodegas b ON b.Articulo=a.Articulo AND b.Bodega=%s '
+        'LEFT JOIN articulosproveedor ap ON ap.Articulo=a.Articulo AND ap.Proveedor=%s '
+        f'WHERE a.Articulo IN ({placeholders}) ORDER BY a.Articulo LIMIT %s FOR UPDATE',
+        (receipt['warehouse'], receipt['vendor_code'], *sorted(articles), len(articles) + 1),
+    )
+    rows = cursor.fetchall()
+    keyed = {(None, True, row['CatalogArticle']): row for row in rows}
+    if len(rows) != len(lines) or {key[2] for key in keyed} != articles:
+        raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING')
+    return keyed
+
+
 def _native_bit(value):
     try:
         return _bit(value)
@@ -81,7 +111,7 @@ def _cost(value):
     return cost
 
 
-def _next_values(row, line, physical_receipt, vendor):
+def _next_values(row, line, physical_receipt, vendor, *, ordered):
     quantity = int(line['quantity'])
     received_cost = _cost(line['unit_cost'])
     if (not line['por_mayor'] or line['unit_factor'] != 1 or line['quantity'] != line['quantity_base']
@@ -93,24 +123,34 @@ def _next_values(row, line, physical_receipt, vendor):
     article = line['article_id']
     if any(row[key] != article for key in ('CatalogArticle', 'WarehouseArticle', 'SupplierArticle')):
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING')
-    if (row['NumeroUnidades'] != 1 or row['Trabajado'] != 255
-            or any(_native_bit(row[key]) for key in (
-                'OrderConsignment', 'Servicio', 'Combo', 'PorLote', 'CatalogConsignment',
-                'WarehouseDisabled', 'SupplierDisabled'))):
+    flags = ('Servicio', 'Combo', 'PorLote', 'CatalogConsignment', 'WarehouseDisabled', 'SupplierDisabled')
+    if ordered:
+        flags = ('OrderConsignment', *flags)
+    if row['NumeroUnidades'] != 1 or row['Trabajado'] != 255 or any(_native_bit(row[key]) for key in flags):
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_PROFILE_UNSUPPORTED')
 
-    numeric = ('Ordered', 'OrderReceived', 'CantDisponible', 'Cant', 'GlobalOrdered', 'SupplierOrdered',
-               'CantDisponibleDet', 'CantDet', 'GlobalOrderedDetail', 'SupplierOrderedDetail')
+    numeric = ('CantDisponible', 'Cant', 'CantDisponibleDet', 'CantDet')
+    if ordered:
+        numeric += ('Ordered', 'OrderReceived', 'GlobalOrdered', 'SupplierOrdered',
+                    'GlobalOrderedDetail', 'SupplierOrderedDetail')
     if any(type(row[key]) is not int or not 0 <= row[key] <= MAX_ID for key in numeric):
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_QUANTITY_UNSUPPORTED')
     if (row['CantDisponibleDet'] != 0 or row['CantDet'] != 0 or row['Cant'] > row['CantDisponible']
             or row['CantDisponible'] + quantity > MAX_ID):
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_STOCK_PROFILE_UNSUPPORTED')
 
-    remaining = row['Ordered'] - row['OrderReceived']
-    if (quantity > remaining or _native_bit(row['Saldada']) or row['GlobalOrdered'] < row['SupplierOrdered']
-            or row['SupplierOrdered'] < remaining):
-        raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_PENDING_MISMATCH')
+    pending = {}
+    if ordered:
+        remaining = row['Ordered'] - row['OrderReceived']
+        if (quantity > remaining or _native_bit(row['Saldada']) or row['GlobalOrdered'] < row['SupplierOrdered']
+                or row['SupplierOrdered'] < remaining):
+            raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_PENDING_MISMATCH')
+        pending = {
+            'OrderReceived': row['OrderReceived'] + quantity,
+            'Saldada': quantity == remaining,
+            'GlobalOrdered': row['GlobalOrdered'] - quantity,
+            'SupplierOrdered': row['SupplierOrdered'] - quantity,
+        }
     current_cost = _cost(row['CostoUnit'])
     if current_cost != _cost(row['CostoUnitDet']):
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_COST_PROFILE_UNSUPPORTED')
@@ -120,10 +160,8 @@ def _next_values(row, line, physical_receipt, vendor):
             raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_LAST_PURCHASE_NEWER')
     average = weighted_unit_cost(row['CantDisponible'], current_cost, quantity, received_cost)
     return {
-        'OrderReceived': row['OrderReceived'] + quantity,
-        'Saldada': quantity == remaining,
+        **pending,
         'CantDisponible': row['CantDisponible'] + quantity,
-        'GlobalOrdered': row['GlobalOrdered'] - quantity,
         'CostoUnit': average,
         'CostoUnitDet': average,
         'CatalogLastPurchase': physical_receipt,
@@ -131,20 +169,19 @@ def _next_values(row, line, physical_receipt, vendor):
         'UltProveedor': vendor,
         'Cant': row['Cant'] + quantity,
         'FechaUltIngreso': physical_receipt,
-        'SupplierOrdered': row['SupplierOrdered'] - quantity,
         'SupplierLastPurchase': physical_receipt,
         'SupplierLastQty': quantity,
     }
 
 
 def lock_receipt_inventory(cursor, receipt):
-    """Lock the native order and stock rows and validate all allocations before writes."""
-    before = _order_rows(cursor, receipt)
+    """Lock scoped stock rows and validate all allocations before writes."""
+    before = _inventory_rows(cursor, receipt)
     allocations = {tuple(line['order_line_key']): line for line in receipt['lines']}
     if len(allocations) != len(receipt['lines']) or not allocations.keys() <= before.keys():
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ALLOCATION_MISMATCH')
     physical_receipt = datetime.combine(date.fromisoformat(receipt['fiscal']['physical_receipt_date']), time.min)
-    changes = {key: _next_values(before[key], line, physical_receipt, receipt['vendor_code'])
+    changes = {key: _next_values(before[key], line, physical_receipt, receipt['vendor_code'], ordered=key[0] is not None)
                for key, line in allocations.items()}
     return before, changes
 
@@ -200,26 +237,32 @@ def apply_receipt_inventory(cursor, receipt, snapshot, *, audit_user, audit_stat
         _lock_cost_history(cursor, article, history_date)
     for key, expected in sorted(changes.items()):
         order_id, bulk, article = key
-        _write_one(cursor, 'UPDATE pedidosarticulos SET CantRecibida=%s,Saldada=%s,Usuario=%s,'
-                   'Estacion=%s,FechaActualizacion=%s WHERE Pedido=%s AND PorMayor=%s AND Articulo=%s',
-                   (expected['OrderReceived'], int(expected['Saldada']), *audit, order_id, int(bulk), article))
-        _write_one(cursor, 'UPDATE artsservs SET CantDisponible=%s,CantPedida=%s,CostoUnit=%s,CostoUnitDet=%s,'
-                    'FechaUltCompra=%s,UltCantComprada=%s,UltProveedor=%s,Usuario=%s,Estacion=%s,'
-                    'FechaActualizacion=%s WHERE Articulo=%s',
-                   (expected['CantDisponible'], expected['GlobalOrdered'], expected['CostoUnit'],
+        pending_sql = ''
+        global_pending = supplier_pending = ()
+        if order_id is not None:
+            _write_one(cursor, 'UPDATE pedidosarticulos SET CantRecibida=%s,Saldada=%s,Usuario=%s,'
+                       'Estacion=%s,FechaActualizacion=%s WHERE Pedido=%s AND PorMayor=%s AND Articulo=%s',
+                       (expected['OrderReceived'], int(expected['Saldada']), *audit, order_id, int(bulk), article))
+            pending_sql = 'CantPedida=%s,'
+            global_pending = (expected['GlobalOrdered'],)
+            supplier_pending = (expected['SupplierOrdered'],)
+        _write_one(cursor, f'UPDATE artsservs SET CantDisponible=%s,{pending_sql}CostoUnit=%s,CostoUnitDet=%s,'
+                   'FechaUltCompra=%s,UltCantComprada=%s,UltProveedor=%s,Usuario=%s,Estacion=%s,'
+                   'FechaActualizacion=%s WHERE Articulo=%s',
+                   (expected['CantDisponible'], *global_pending, expected['CostoUnit'],
                     expected['CostoUnitDet'], expected['CatalogLastPurchase'], expected['CatalogLastQty'],
                     expected['UltProveedor'], *audit, article))
         _write_one(cursor, 'UPDATE articulosbodegas SET Cant=%s,FechaUltIngreso=%s,'
                    'Usuario=%s,Estacion=%s,FechaActualizacion=%s WHERE Articulo=%s AND Bodega=%s',
                    (expected['Cant'], expected['FechaUltIngreso'], *audit, article, receipt['warehouse']))
-        _write_one(cursor, 'UPDATE articulosproveedor SET CantPedida=%s,FechaUltCompra=%s,UltCantComprada=%s,'
+        _write_one(cursor, f'UPDATE articulosproveedor SET {pending_sql}FechaUltCompra=%s,UltCantComprada=%s,'
                    'Usuario=%s,Estacion=%s,FechaActualizacion=%s WHERE Articulo=%s AND Proveedor=%s',
-                   (expected['SupplierOrdered'], expected['SupplierLastPurchase'], expected['SupplierLastQty'],
+                   (*supplier_pending, expected['SupplierLastPurchase'], expected['SupplierLastQty'],
                     *audit, article, receipt['vendor_code']))
         if article in changed_costs:
             _save_cost_history(cursor, article, history_date, changed_costs[article], audit)
 
-    after = _order_rows(cursor, receipt)
+    after = _inventory_rows(cursor, receipt)
     if after.keys() != before.keys():
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_READBACK_MISMATCH')
     for key, old in before.items():
@@ -229,10 +272,13 @@ def apply_receipt_inventory(cursor, receipt, snapshot, *, audit_user, audit_stat
             expected.update(changes[key])
             actual = {field: value for field, value in actual.items() if field not in AUTO_TIMESTAMPS}
             expected = {field: value for field, value in expected.items() if field not in AUTO_TIMESTAMPS}
-            actual['Saldada'] = _native_bit(actual['Saldada'])
+            prefixes = ('Catalog', 'Warehouse', 'Supplier')
+            if key[0] is not None:
+                actual['Saldada'] = _native_bit(actual['Saldada'])
+                prefixes += ('Order',)
             for field in ('CostoUnit', 'CostoUnitDet'):
                 actual[field] = _cost(actual[field])
-            for prefix in ('Order', 'Catalog', 'Warehouse', 'Supplier'):
+            for prefix in prefixes:
                 expected.update({prefix + 'User': audit_user, prefix + 'Station': audit_station,
                                  prefix + 'Updated': applied_at})
         if actual != expected:

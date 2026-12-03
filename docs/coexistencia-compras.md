@@ -193,6 +193,16 @@ los `SELECT` por columna declarados en `purchase_price_source.py`, `UPDATE`
 por columna en `artsservsprecios` y `SELECT`/`INSERT` del diario
 `retail_price_application` para registrar una sola confirmación por operación.
 
+**Recepción contra factura.** Con `invoice_receipt_enabled` activo en el escritor
+certificado y la opción equivalente en FiscalBot, el contrato de factura deja
+`order_id` y `order_checksum` en null. Cada línea identifica su artículo y
+presentación con un primer elemento null en `order_line_key`. Si se informa
+`comparison_order_id`, SGA verifica que exista, corresponda al proveedor y tenga
+saldadas las líneas vigentes con cantidad pedida. Puede haber diferencia entre lo pedido y lo recibido.
+El recibo conserva `Pedido=null`. La OC opcional y sus cantidades pendientes se
+usan para consulta y no reciben escrituras. El diario, el inventario, el costo y
+la CxP se confirman en la misma transacción certificada.
+
 La transacción nativa deberá deduplicar por operación y factura, asignar consecutivos
 con el mecanismo SGA, guardar recibo/CxP, modificar existencias y valoración,
 actualizar agregados/saldos de OC y verificar el commit. La confirmación tendrá

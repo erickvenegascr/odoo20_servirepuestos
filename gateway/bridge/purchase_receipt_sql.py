@@ -7,9 +7,10 @@ from decimal import Decimal, ROUND_HALF_UP
 
 import pymysql
 
+from .catalog_source import bit, text
 from .purchase_credit_receipt import PurchaseCreditReceiptSource, _regular_credit
 from .purchase_effects_contract import (
-    COMMON, MAX_ID, NativeResultUnknown, NativeResultUnverified, PurchaseEffectsError,
+    COMMON, MAX_ID, MAX_LINES, NativeResultUnknown, NativeResultUnverified, PurchaseEffectsError,
     digest, reconcile_receive, request,
 )
 from .purchase_order_sql import GRANT, RETRYABLE
@@ -177,6 +178,11 @@ class PurchaseReceiptSql:
                         raise PurchaseEffectsError('SGA_RECEIPT_OPERATION_CONTENT_CONFLICT')
                     return reconcile_receive(operation, json.loads(prior['result']))
 
+                if receipt['order_id'] is None:
+                    if self.config.get('invoice_receipt_enabled') is not True:
+                        raise PurchaseEffectsError('SGA_INVOICE_RECEIPT_NOT_ENABLED')
+                    self._verify_comparison_order(cursor, receipt)
+
                 self._assert_invoice_absent(cursor, receipt)
                 cursor.execute('SELECT Recibo FROM recibos ORDER BY Recibo DESC LIMIT 1 FOR UPDATE')
                 highest = cursor.fetchone()
@@ -187,7 +193,8 @@ class PurchaseReceiptSql:
 
                 opening_debt = lock_supplier_debt(cursor, receipt['vendor_code'])
                 before = lock_receipt_inventory(cursor, receipt)
-                self._verify_order_binding(connection, receipt)
+                if receipt['order_id'] is not None:
+                    self._verify_order_binding(connection, receipt)
                 cursor.execute('SELECT NOW() AS applied_at')
                 applied_at = cursor.fetchone()['applied_at']
                 actor = self.config['audit_user'], self.config['audit_station']
@@ -252,6 +259,23 @@ class PurchaseReceiptSql:
             if cursor.fetchone():
                 raise PurchaseEffectsError('SGA_RECEIPT_INVOICE_ALREADY_PRESENT')
 
+    @staticmethod
+    def _verify_comparison_order(cursor, receipt):
+        order_id = receipt['comparison_order_id']
+        if order_id is None:
+            return
+        cursor.execute('SELECT p.Proveedor,pa.CantPedida,pa.Saldada,a.Trabajado FROM pedidos p '
+                       'JOIN pedidosarticulos pa ON pa.Pedido=p.Pedido '
+                       'LEFT JOIN artsservs a ON a.Articulo=pa.Articulo WHERE p.Pedido=%s '
+                       'ORDER BY pa.PorMayor,pa.Articulo LIMIT %s FOR UPDATE',
+                       (order_id, MAX_LINES + 1))
+        lines = cursor.fetchall()
+        if not 1 <= len(lines) <= MAX_LINES or any(
+                text(line['Proveedor']) != receipt['vendor_code'] or line['Trabajado'] is None for line in lines):
+            raise PurchaseEffectsError('SGA_RECEIPT_COMPARISON_ORDER_UNAVAILABLE')
+        if any(line['Trabajado'] and line['CantPedida'] and not bit(line['Saldada']) for line in lines):
+            raise PurchaseEffectsError('SGA_RECEIPT_COMPARISON_ORDER_NOT_SETTLED')
+
     def _verify_order_binding(self, connection, receipt):
         reader = PurchaseSource(self.source_config)
         reader.connection = connection
@@ -307,13 +331,15 @@ class PurchaseReceiptSql:
                           'average_cost_base': float(costs[tuple(line['order_line_key'])])})
         result = {**{key: operation[key] for key in COMMON | {'request_checksum'}}, 'status': 'synchronized',
                   'receipt_ids': [number], 'order_id': receipt['order_id'], 'ap_confirmed': True,
-                  'order_verified': True, 'stock_confirmed': True, 'valuation_confirmed': True,
+                  'order_verified': receipt['order_id'] is not None, 'stock_confirmed': True, 'valuation_confirmed': True,
                   'fiscal_confirmed': True, 'fiscal_checksum': digest(receipt['fiscal']),
                   'physical_receipt_date': receipt['fiscal']['physical_receipt_date'], 'lines': lines,
                   'payable': {'invoice_key': receipt['invoice_key'], 'primary_key': proof['payable']['primary_key'],
                               'detail_keys': [proof['payable']['detail_key']], 'currency': 'CRC',
                               'amount_total': proof['payable']['total'], 'exchange_rate': 1,
                               'payment_terms': receipt['fiscal']['payment_terms']}}
+        if receipt['order_id'] is None:
+            result['comparison_order_id'] = receipt['comparison_order_id']
         return reconcile_receive(operation, result)
 
 
