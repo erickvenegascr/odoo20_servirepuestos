@@ -189,6 +189,10 @@ def receipt(value, *, version=1):
     fields = RECEIPT_FIELDS | ({'fiscal'} if version == 2 else set())
     if orderless:
         fields |= {'comparison_order_id'}
+    if isinstance(value, dict) and 'zero_opening' in value:
+        if not orderless or value['zero_opening'] is not True:
+            _fail('INVALID_PURCHASE_RECEIPT_ZERO_OPENING')
+        fields.add('zero_opening')
     _keys(value, fields, 'INVALID_PURCHASE_RECEIPT_FIELDS')
     _text(value['invoice_key'], 128, 'INVALID_PURCHASE_INVOICE_KEY')
     _text(value['invoice_number'], 20, 'PURCHASE_INVOICE_NUMBER_EXCEEDS_SGA_FORMAT')
@@ -611,9 +615,14 @@ def _receive_result(operation, result, invoice_binding):
         required |= {'fiscal_checksum', 'fiscal_confirmed', 'physical_receipt_date'}
     expected = operation['receipt']
     orderless = 'comparison_order_id' in expected
+    zero_opening = 'zero_opening' in expected
     if orderless:
-        required |= {'comparison_order_id'}
+        required.add('comparison_order_id')
+    if zero_opening:
+        required.add('zero_opening')
     _keys(result, required, 'INVALID_PURCHASE_RECEIPT_CONFIRMATION')
+    if zero_opening and result['zero_opening'] is not True:
+        _fail('PURCHASE_RECEIPT_ZERO_OPENING_UNCONFIRMED')
     for flag in ('stock_confirmed', 'valuation_confirmed', 'ap_confirmed'):
         if result[flag] is not True:
             _fail('PURCHASE_RECEIPT_NATIVE_EFFECT_UNCONFIRMED')
@@ -672,10 +681,13 @@ def _receive_result(operation, result, invoice_binding):
             _fail('PURCHASE_RECEIPT_NATIVE_LINE_IDENTITY_MISMATCH')
         if line['cost_confirmed'] is not True or not _equal_money(line['unit_cost_base'], wanted['unit_cost_base']):
             _fail('PURCHASE_RECEIPT_COST_UNCONFIRMED')
-        _number(line['average_cost_base'])  # native result, never a local average.
+        average = _number(line['average_cost_base'])  # native result, never a local average.
+        unit_cost = _number(line['unit_cost_base'])
+        if zero_opening and not average == unit_cost == _number(wanted['unit_cost']):
+            _fail('PURCHASE_RECEIPT_ZERO_OPENING_COST_MISMATCH')
         used_receipts.add(line['receipt_id'])
         native_key = (line['receipt_id'], line['por_mayor'], line['article_id'])
-        conditions = (_number(line['unit_cost_base']), _number(line['average_cost_base']))
+        conditions = (unit_cost, average)
         if native_key in native_rows and native_rows[native_key] != conditions:
             _fail('PURCHASE_RECEIPT_NATIVE_KEY_CONFLICT')
         native_rows[native_key] = conditions

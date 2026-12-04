@@ -105,6 +105,53 @@ class PurchaseReceiptInventoryTest(TestCase):
         history = [args for sql, args in calls if sql.startswith('INSERT INTO artsservsprecioshi')]
         self.assertEqual([(args[0], args[1], args[-1]) for args in history], [(datetime(2026, 11, 21), Decimal('12'), 498)])
 
+    def test_zero_opening_locks_all_warehouses_and_uses_invoice_unit_cost(self):
+        native = invoice_stock(498, 0, '10')
+        warehouse = {'Articulo': 498, 'Bodega': 1, 'Cant': 0, 'CantDet': 0}
+        receipt = {**SCOPE, 'order_id': None, 'zero_opening': True,
+                   'lines': [allocation(498, 2, 15, order_id=None)]}
+        cursor = Mock()
+        cursor.fetchall.side_effect = [[native], [warehouse, {**warehouse, 'Bodega': 2}]]
+
+        _before, changes = lock_receipt_inventory(cursor, receipt)
+
+        self.assertEqual(changes[(None, True, 498)]['CostoUnit'], Decimal('15.0000'))
+        sql, params = cursor.execute.call_args.args
+        self.assertIn('FROM articulosbodegas WHERE Articulo IN (%s)', sql)
+        self.assertTrue(sql.endswith('ORDER BY Articulo,Bodega FOR UPDATE'))
+        self.assertEqual(params, (498,))
+
+    def test_zero_opening_refuses_nonzero_global_or_warehouse_stock(self):
+        native = invoice_stock(498, 0, '10')
+        warehouse = {'Articulo': 498, 'Bodega': 1, 'Cant': 0, 'CantDet': 0}
+        receipt = {**SCOPE, 'order_id': None, 'zero_opening': True,
+                   'lines': [allocation(498, 2, 15, order_id=None)]}
+        for field in ('CantDisponible', 'CantDisponibleDet', 'Cant', 'CantDet'):
+            with self.subTest(field=field):
+                cursor = Mock()
+                cursor.fetchall.side_effect = [[{**native, field: 1}]]
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_OPENING_STOCK_NOT_ZERO'):
+                    lock_receipt_inventory(cursor, receipt)
+                self.assertEqual(cursor.execute.call_count, 1)
+        for field in ('Cant', 'CantDet'):
+            with self.subTest(other_warehouse_field=field):
+                cursor = Mock()
+                cursor.fetchall.side_effect = [[native], [
+                    warehouse, {**warehouse, 'Bodega': 2, field: 1}, {**warehouse, 'Bodega': 3, field: -1},
+                ]]
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_OPENING_STOCK_NOT_ZERO'):
+                    lock_receipt_inventory(cursor, receipt)
+                self.assertTrue(all(call.args[0].startswith('SELECT') for call in cursor.execute.call_args_list))
+
+    def test_zero_opening_requires_a_mapped_warehouse_row(self):
+        native = invoice_stock(498, 0, '10')
+        receipt = {**SCOPE, 'order_id': None, 'zero_opening': True,
+                   'lines': [allocation(498, 2, 15, order_id=None)]}
+        cursor = Mock()
+        cursor.fetchall.side_effect = [[{**native, 'WarehouseArticle': None}]]
+        with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING'):
+            lock_receipt_inventory(cursor, receipt)
+
     def test_invoice_receipt_rejects_duplicate_articles_and_order_line_keys_before_lock(self):
         line = allocation(498, 2, 15, order_id=None)
         duplicate = [line, {**line, 'quantity': 3}]
