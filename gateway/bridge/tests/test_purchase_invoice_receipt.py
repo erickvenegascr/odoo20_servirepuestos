@@ -21,6 +21,19 @@ def invoice_receipt(comparison_order=None):
 
 
 class InvoiceReceiptTests(TestCase):
+    def _writer(self):
+        source = {'host': 'localhost', 'database': 'sgadata_lab', 'user': 'reader', 'instance': SOURCE}
+        config = {**source, 'user': 'writer_lab', 'password': 'lab', 'application_id': APP,
+                  'source_instance': SOURCE, 'integration_schema': 'sga_receipt_lab',
+                  'profile': 'crc_iva13_credit_factor_one', 'evidence_reference': 'isolated fixture',
+                  'audit_user': 'TEST', 'audit_station': 12, 'invoice_receipt_enabled': True}
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.rowcount = 1
+        writer = PurchaseReceiptSql(config, source, APP, connect=Mock(return_value=connection))
+        writer._assert_database = Mock()
+        return writer, connection, cursor
+
     def test_receipt_and_confirmation_keep_comparison_out_of_the_inventory_binding(self):
         for comparison in (None, 55):
             with self.subTest(comparison=comparison):
@@ -40,6 +53,41 @@ class InvoiceReceiptTests(TestCase):
         wrong_binding['receipt']['lines'][0]['order_line_key'][0] = 55
         with self.assertRaises(contract.PurchaseEffectsError):
             contract.request(rehash(wrong_binding))
+
+    def test_zero_opening_requires_orderless_v2_and_a_matching_average(self):
+        operation = invoice_receipt(55)
+        operation['receipt']['zero_opening'] = True
+        rehash(operation)
+        self.assertEqual(operation, contract.request(operation))
+
+        for version, receipt in (
+            (1, {**credit_request()['receipt'], 'zero_opening': True}),
+            (2, {**credit_request()['receipt'], 'zero_opening': True}),
+            *[(2, {**operation['receipt'], 'zero_opening': value}) for value in (False, 1, None)],
+        ):
+            with self.subTest(version=version, value=receipt['zero_opening']):
+                with self.assertRaisesRegex(contract.PurchaseEffectsError, 'INVALID_PURCHASE_RECEIPT_ZERO_OPENING'):
+                    contract.receipt(receipt, version=version)
+
+        result = native_receive(operation)
+        result.update(order_verified=False, comparison_order_id=55)
+        result['lines'][0]['average_cost_base'] = operation['receipt']['lines'][0]['unit_cost']
+        with self.assertRaises(contract.NativeResultUnverified):
+            contract.reconcile_receive(operation, result)
+        result['zero_opening'] = True
+        self.assertEqual(result, contract.reconcile_receive(operation, result))
+        for marker in (False, 1):
+            with self.assertRaises(contract.NativeResultUnverified):
+                contract.reconcile_receive(operation, {**result, 'zero_opening': marker})
+
+        incorrect = copy.deepcopy(result)
+        incorrect['lines'][0]['average_cost_base'] += .0001
+        with self.assertRaises(contract.NativeResultUnverified):
+            contract.reconcile_receive(operation, incorrect)
+
+        legacy = invoice_receipt(55)
+        with self.assertRaises(contract.NativeResultUnverified):
+            contract.reconcile_receive(legacy, {**result, 'request_checksum': legacy['request_checksum']})
 
     def test_optional_order_must_be_settled_even_if_not_received_in_full(self):
         cursor = Mock()
@@ -69,20 +117,10 @@ class InvoiceReceiptTests(TestCase):
         operation = invoice_receipt()
         result = native_receive(operation)
         result.update(order_verified=False, comparison_order_id=None)
-        source = {'host': 'localhost', 'database': 'sgadata_lab', 'user': 'reader', 'instance': SOURCE}
-        config = {**source, 'user': 'writer_lab', 'password': 'lab', 'application_id': APP,
-                  'source_instance': SOURCE, 'integration_schema': 'sga_receipt_lab',
-                  'profile': 'crc_iva13_credit_factor_one', 'evidence_reference': 'isolated fixture',
-                  'audit_user': 'TEST', 'audit_station': 12, 'invoice_receipt_enabled': True}
-
-        connection = MagicMock()
-        cursor = connection.cursor.return_value.__enter__.return_value
-        cursor.rowcount = 1
+        writer, connection, cursor = self._writer()
         counter = {'Recibo': 100}
         applied = {'applied_at': datetime(2026, 11, 19, 10, 5)}
         cursor.fetchone.side_effect = [counter, None, *[None] * 6, counter, applied]
-        writer = PurchaseReceiptSql(config, source, APP, connect=Mock(return_value=connection))
-        writer._assert_database = Mock()
         writer._verify_documents = Mock(return_value=result)
         with (patch('bridge.purchase_receipt_sql.lock_receipt_inventory') as plan,
               patch('bridge.purchase_receipt_sql.apply_receipt_inventory') as apply_stock,
@@ -110,3 +148,66 @@ class InvoiceReceiptTests(TestCase):
         cursor.fetchone.side_effect = [counter, None, {'recibo': 101}]
         self.assertEqual('SGA_RECEIPT_INVOICE_ALREADY_PRESENT', writer.apply(duplicate)['code'])
         connection.commit.assert_called_once()
+
+    def test_zero_opening_rejection_never_applies_or_journals_anything(self):
+        operation = invoice_receipt()
+        operation['receipt']['zero_opening'] = True
+        rehash(operation)
+        writer, connection, cursor = self._writer()
+        counter = {'Recibo': 100}
+        cursor.fetchone.side_effect = [counter, None, *[None] * 6, counter]
+        with (patch('bridge.purchase_receipt_sql.lock_supplier_debt', return_value=Decimal(0)),
+              patch('bridge.purchase_receipt_sql.lock_receipt_inventory',
+                    side_effect=contract.PurchaseEffectsError('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO'))):
+            result = writer.apply(operation)
+
+        self.assertEqual('blocked', result['status'])
+        self.assertEqual('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO', result['code'])
+        self.assertEqual(operation['request_checksum'], result['request_checksum'])
+        connection.commit.assert_not_called()
+        connection.rollback.assert_called_once()
+        self.assertFalse(any(call.args[0].startswith(('INSERT', 'UPDATE'))
+                             for call in cursor.execute.call_args_list))
+
+    def test_zero_opening_ack_is_replayed_after_stock_changes(self):
+        operation = invoice_receipt()
+        receipt = operation['receipt']
+        receipt['zero_opening'] = True
+        rehash(operation)
+        line = receipt['lines'][0]
+        native_cost = Decimal(str(line['unit_cost']))
+        writer, connection, cursor = self._writer()
+        counter = {'Recibo': 100}
+        applied = {'applied_at': datetime(2026, 11, 19, 10, 5)}
+        total = receipt['totals']['total']
+        payable = {'FormaPago': 2, 'Cerrada': 0, 'MontoPagarColones': total, 'MontoDeudaReal': total,
+                   **dict.fromkeys(('MontoPagarDolares', 'MontoCancelado', 'MontoNotas',
+                                    'Retencion', 'MontoPagosPend'), 0)}
+        cursor.fetchone.side_effect = [counter, None, *[None] * 6, counter, applied, payable]
+        vendor, invoice = receipt['vendor_code'], receipt['invoice_number']
+        with (patch('bridge.purchase_receipt_sql.lock_receipt_inventory') as plan,
+              patch('bridge.purchase_receipt_sql.apply_receipt_inventory',
+                    return_value={tuple(line['order_line_key']): native_cost}) as apply_stock,
+              patch('bridge.purchase_receipt_sql.lock_supplier_debt', return_value=Decimal(0)),
+              patch('bridge.purchase_receipt_sql.set_locked_supplier_debt'),
+              patch('bridge.purchase_receipt_sql.PurchaseCreditReceiptSource') as reader):
+            reader.return_value.verify.return_value = {
+                'status': 'matched', 'receipt_id': 101,
+                'payable': {'primary_key': [vendor, invoice], 'detail_key': [vendor, invoice, vendor, invoice],
+                            'total': total},
+            }
+            result = writer.apply(operation)
+            self.assertIs(result['zero_opening'], True)
+            self.assertEqual(line['unit_cost'], result['lines'][0]['average_cost_base'])
+
+            plan.side_effect = contract.PurchaseEffectsError('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO')
+            cursor.fetchone.side_effect = [counter, {'request_hash': operation['request_checksum'],
+                                                     'result': json.dumps(result)}]
+            self.assertEqual(result, writer.apply(operation))
+            plan.assert_called_once()
+            apply_stock.assert_called_once()
+
+        connection.commit.assert_called_once()
+        statements = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertEqual(1, sum(sql.startswith('INSERT INTO `sga_receipt_lab`.`purchase_receipt_application`')
+                                for sql in statements))

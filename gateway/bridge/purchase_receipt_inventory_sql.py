@@ -174,12 +174,36 @@ def _next_values(row, line, physical_receipt, vendor, *, ordered):
     }
 
 
+def _assert_zero_opening(cursor, before, warehouse):
+    articles = sorted(key[2] for key in before)
+    for row in before.values():
+        if row['WarehouseArticle'] != row['CatalogArticle']:
+            raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING')
+        if any(row[field] != 0 for field in ('CantDisponible', 'CantDisponibleDet', 'Cant', 'CantDet')):
+            raise PurchaseEffectsError('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO')
+
+    # Check each warehouse row, since positive and negative balances may offset globally.
+    placeholders = ','.join(['%s'] * len(articles))
+    cursor.execute(
+        'SELECT Articulo,Bodega,Cant,CantDet FROM articulosbodegas '
+        f'WHERE Articulo IN ({placeholders}) ORDER BY Articulo,Bodega FOR UPDATE',
+        tuple(articles),
+    )
+    warehouse_rows = cursor.fetchall()
+    if {row['Articulo'] for row in warehouse_rows if row['Bodega'] == warehouse} != set(articles):
+        raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING')
+    if any(row['Cant'] != 0 or row['CantDet'] != 0 for row in warehouse_rows):
+        raise PurchaseEffectsError('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO')
+
+
 def lock_receipt_inventory(cursor, receipt):
     """Lock scoped stock rows and validate all allocations before writes."""
     before = _inventory_rows(cursor, receipt)
     allocations = {tuple(line['order_line_key']): line for line in receipt['lines']}
     if len(allocations) != len(receipt['lines']) or not allocations.keys() <= before.keys():
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ALLOCATION_MISMATCH')
+    if receipt.get('zero_opening'):
+        _assert_zero_opening(cursor, before, receipt['warehouse'])
     physical_receipt = datetime.combine(date.fromisoformat(receipt['fiscal']['physical_receipt_date']), time.min)
     changes = {key: _next_values(before[key], line, physical_receipt, receipt['vendor_code'], ordered=key[0] is not None)
                for key, line in allocations.items()}

@@ -340,6 +340,8 @@ class PurchaseReceiptSql:
                               'payment_terms': receipt['fiscal']['payment_terms']}}
         if receipt['order_id'] is None:
             result['comparison_order_id'] = receipt['comparison_order_id']
+        if receipt.get('zero_opening'):
+            result['zero_opening'] = True
         return reconcile_receive(operation, result)
 
 
