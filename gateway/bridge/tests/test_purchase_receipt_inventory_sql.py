@@ -152,6 +152,54 @@ class PurchaseReceiptInventoryTest(TestCase):
         with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING'):
             lock_receipt_inventory(cursor, receipt)
 
+    def test_reconciled_opening_preserves_average_at_existing_and_new_stock_levels(self):
+        receipt = {**SCOPE, 'order_id': None, 'opening_stock': [
+                       {'article_id': 498, 'quantity': 8, 'unit_cost': 10.1234},
+                       {'article_id': 3674, 'quantity': 0, 'unit_cost': None},
+                   ], 'lines': [allocation(498, 2, 15, order_id=None), allocation(3674, 1, 25, order_id=None)]}
+        cursor = Mock()
+        cursor.fetchall.side_effect = [[invoice_stock(498, 8, '10.1234'), invoice_stock(3674, 0, '17')], [
+            {'Articulo': 498, 'Bodega': 1, 'Cant': 8, 'CantDet': 0},
+            {'Articulo': 498, 'Bodega': 2, 'Cant': 0, 'CantDet': 0},
+            {'Articulo': 3674, 'Bodega': 1, 'Cant': 0, 'CantDet': 0},
+        ]]
+        _before, changes = lock_receipt_inventory(cursor, receipt)
+        self.assertEqual(changes[(None, True, 498)]['CostoUnit'], Decimal('11.0987'))
+        self.assertEqual(changes[(None, True, 3674)]['CostoUnit'], Decimal('25.0000'))
+        sql, args = cursor.execute.call_args.args
+        self.assertTrue(sql.endswith('ORDER BY Articulo,Bodega FOR UPDATE'))
+        self.assertEqual(args, (498, 3674))
+
+    def test_reconciled_opening_rejects_exact_stock_cost_and_warehouse_drift(self):
+        receipt = {**SCOPE, 'order_id': None, 'opening_stock': [
+                       {'article_id': 498, 'quantity': 8, 'unit_cost': 10.1234},
+                   ], 'lines': [allocation(498, 2, 15, order_id=None)]}
+        native = invoice_stock(498, 8, '10.1234')
+        warehouse = {'Articulo': 498, 'Bodega': 1, 'Cant': 8, 'CantDet': 0}
+        for field, value in (
+            ('CantDisponible', 9), ('Cant', 7), ('CantDisponibleDet', 1), ('CantDet', 1),
+            ('CostoUnit', Decimal('10.1235')), ('CostoUnitDet', Decimal('10.1235')),
+        ):
+            with self.subTest(native=field):
+                cursor = Mock()
+                cursor.fetchall.side_effect = [[dict(native, **{field: value})]]
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_OPENING_STOCK_CHANGED'):
+                    lock_receipt_inventory(cursor, receipt)
+        for warehouses in (
+            [dict(warehouse, Cant=7)], [dict(warehouse, CantDet=1)],
+            [warehouse, dict(warehouse, Bodega=2, Cant=1), dict(warehouse, Bodega=3, Cant=-1)],
+        ):
+            with self.subTest(warehouses=warehouses):
+                cursor = Mock()
+                cursor.fetchall.side_effect = [[native], warehouses]
+                with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_OPENING_STOCK_CHANGED'):
+                    lock_receipt_inventory(cursor, receipt)
+
+        cursor = Mock()
+        cursor.fetchall.side_effect = [[native], [dict(warehouse, Bodega=2, Cant=0)]]
+        with self.assertRaisesRegex(PurchaseEffectsError, 'SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING'):
+            lock_receipt_inventory(cursor, receipt)
+
     def test_invoice_receipt_rejects_duplicate_articles_and_order_line_keys_before_lock(self):
         line = allocation(498, 2, 15, order_id=None)
         duplicate = [line, {**line, 'quantity': 3}]

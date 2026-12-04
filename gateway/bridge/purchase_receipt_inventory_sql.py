@@ -174,15 +174,30 @@ def _next_values(row, line, physical_receipt, vendor, *, ordered):
     }
 
 
-def _assert_zero_opening(cursor, before, warehouse):
-    articles = sorted(key[2] for key in before)
+def _assert_opening_stock(cursor, before, warehouse, opening):
+    expected = ({row['article_id']: (row['quantity'], row['unit_cost']) for row in opening}
+                if opening is not None else {key[2]: (0, None) for key in before})
+    mismatch = ('SGA_RECEIPT_OPENING_STOCK_CHANGED' if opening is not None
+                else 'SGA_RECEIPT_OPENING_STOCK_NOT_ZERO')
     for row in before.values():
-        if row['WarehouseArticle'] != row['CatalogArticle']:
+        article = row['CatalogArticle']
+        if row['WarehouseArticle'] != article:
             raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING')
-        if any(row[field] != 0 for field in ('CantDisponible', 'CantDisponibleDet', 'Cant', 'CantDet')):
-            raise PurchaseEffectsError('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO')
+        quantity, unit_cost = expected[article]
+        if (row['CantDisponible'] != quantity or row['Cant'] != quantity
+                or row['CantDisponibleDet'] != 0 or row['CantDet'] != 0):
+            raise PurchaseEffectsError(mismatch)
+        if quantity:
+            cost = Decimal(str(unit_cost))
+            try:
+                actual = (_cost(row['CostoUnit']), _cost(row['CostoUnitDet']))
+            except PurchaseEffectsError:
+                raise PurchaseEffectsError(mismatch) from None
+            if actual != (cost, cost):
+                raise PurchaseEffectsError(mismatch)
 
     # Check each warehouse row, since positive and negative balances may offset globally.
+    articles = sorted(expected)
     placeholders = ','.join(['%s'] * len(articles))
     cursor.execute(
         'SELECT Articulo,Bodega,Cant,CantDet FROM articulosbodegas '
@@ -192,8 +207,10 @@ def _assert_zero_opening(cursor, before, warehouse):
     warehouse_rows = cursor.fetchall()
     if {row['Articulo'] for row in warehouse_rows if row['Bodega'] == warehouse} != set(articles):
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ARTICLE_RELATION_MISSING')
-    if any(row['Cant'] != 0 or row['CantDet'] != 0 for row in warehouse_rows):
-        raise PurchaseEffectsError('SGA_RECEIPT_OPENING_STOCK_NOT_ZERO')
+    for row in warehouse_rows:
+        quantity = expected[row['Articulo']][0] if row['Bodega'] == warehouse else 0
+        if row['Cant'] != quantity or row['CantDet'] != 0:
+            raise PurchaseEffectsError(mismatch)
 
 
 def lock_receipt_inventory(cursor, receipt):
@@ -202,8 +219,8 @@ def lock_receipt_inventory(cursor, receipt):
     allocations = {tuple(line['order_line_key']): line for line in receipt['lines']}
     if len(allocations) != len(receipt['lines']) or not allocations.keys() <= before.keys():
         raise PurchaseEffectsError('SGA_RECEIPT_INVENTORY_ALLOCATION_MISMATCH')
-    if receipt.get('zero_opening'):
-        _assert_zero_opening(cursor, before, receipt['warehouse'])
+    if receipt.get('zero_opening') or 'opening_stock' in receipt:
+        _assert_opening_stock(cursor, before, receipt['warehouse'], receipt.get('opening_stock'))
     physical_receipt = datetime.combine(date.fromisoformat(receipt['fiscal']['physical_receipt_date']), time.min)
     changes = {key: _next_values(before[key], line, physical_receipt, receipt['vendor_code'], ordered=key[0] is not None)
                for key, line in allocations.items()}
