@@ -184,6 +184,29 @@ def _receipt_line_key(value, order_id):
     return value
 
 
+def _validate_opening_stock(opening, lines):
+    code = 'INVALID_PURCHASE_RECEIPT_OPENING_STOCK'
+    articles = sorted({line['article_id'] for line in lines})
+    if not isinstance(opening, list) or len(opening) != len(lines) or len(opening) != len(articles):
+        _fail(code)
+    for row, article in zip(opening, articles, strict=True):
+        _keys(row, {'article_id', 'quantity', 'unit_cost'}, code)
+        quantity = row['quantity']
+        if (type(row['article_id']) is not int or row['article_id'] != article
+                or type(quantity) is not int or not 0 <= quantity <= MAX_ID):
+            _fail(code)
+        if quantity == 0:
+            if row['unit_cost'] is not None:
+                _fail(code)
+        else:
+            try:
+                cost = _number(row['unit_cost'])
+            except PurchaseEffectsError:
+                raise PurchaseEffectsError(code) from None
+            if not cost or cost != cost.quantize(Decimal('.0001')):
+                _fail(code)
+
+
 def receipt(value, *, version=1):
     orderless = version == 2 and isinstance(value, dict) and 'comparison_order_id' in value
     fields = RECEIPT_FIELDS | ({'fiscal'} if version == 2 else set())
@@ -193,6 +216,10 @@ def receipt(value, *, version=1):
         if not orderless or value['zero_opening'] is not True:
             _fail('INVALID_PURCHASE_RECEIPT_ZERO_OPENING')
         fields.add('zero_opening')
+    if isinstance(value, dict) and 'opening_stock' in value:
+        if not orderless or 'zero_opening' in value:
+            _fail('INVALID_PURCHASE_RECEIPT_OPENING_STOCK')
+        fields.add('opening_stock')
     _keys(value, fields, 'INVALID_PURCHASE_RECEIPT_FIELDS')
     _text(value['invoice_key'], 128, 'INVALID_PURCHASE_INVOICE_KEY')
     _text(value['invoice_number'], 20, 'PURCHASE_INVOICE_NUMBER_EXCEEDS_SGA_FORMAT')
@@ -255,6 +282,8 @@ def receipt(value, *, version=1):
             grouped[group_key] = (conditions, total_quantity + quantity)
         else:
             grouped[group_key] = (conditions, quantity)
+    if 'opening_stock' in value:
+        _validate_opening_stock(value['opening_stock'], lines)
     # Contract 1 covers ordinary merchandise with net costs allocated to lines.
     # It cannot represent unallocated charges/discounts or capitalized taxes/CIF.
     # This is only an arithmetic check, not an inferred VAT or native AP rule.
