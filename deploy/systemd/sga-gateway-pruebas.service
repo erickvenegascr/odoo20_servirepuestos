@@ -1,0 +1,25 @@
+[Unit]
+Description=SGA pruebas stage 1 SELECT and ping only
+After=network-online.target mariadb.service
+
+[Service]
+Type=simple
+User=sgagwtest
+Group=sgagwtest
+WorkingDirectory=/opt/sga-gateway-pruebas/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LANG=C
+ExecStart=/opt/sga-gateway/venv/bin/python tools/stage1_gateway.py
+UMask=0077
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadOnlyDirectories=/opt/sga-gateway /etc/sga-gateway-pruebas
+InaccessibleDirectories=/etc/sga-gateway /var/lib/sga-gateway
+ReadWriteDirectories=/var/lib/sga-gateway-pruebas
+
+[Install]
+WantedBy=multi-user.target
