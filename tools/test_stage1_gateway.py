@@ -77,7 +77,7 @@ class Stage1Test(unittest.TestCase):
                 client.acks.append(values['result'])
                 if client.fail:
                     raise OSError('simulated lost acknowledgement')
-                return {'status': 'ok'}
+                return {'status': 'acknowledged', 'message_id': values['message_id']}
 
         client = Client()
         with tempfile.TemporaryDirectory() as directory:

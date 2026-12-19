@@ -142,7 +142,7 @@ def exchange_ping(client, db, application_id, article):
             db.execute('INSERT OR IGNORE INTO receipts(message,checksum,result) VALUES (?,?,?)',
                        (mid, checksum, json.dumps(result, sort_keys=True)))
         reply = client.call('ack', message_id=mid, lease=message['lease'], result=result)
-        if reply.get('status') != 'ok':
+        if reply.get('status') != 'acknowledged' or reply.get('message_id') != mid:
             raise IsolationError('STAGE1_ACK_NOT_CONFIRMED')
         with db:
             db.execute('UPDATE receipts SET acknowledged=1 WHERE message=?', (mid,))
