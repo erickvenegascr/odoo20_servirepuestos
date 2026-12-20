@@ -47,12 +47,16 @@ def contract(mid,p):
     check(p['total']-sum(v for n,v in p['receipts'])-sum(v for n,t,v,tax in p['notes'])==p['after'],'settlement amount')
 
 
+def record(cols,values):
+    return {k:int.from_bytes(v,'big') if isinstance(v,bytes) and len(v)==1 else v for k,v in zip(cols,values)}
+
+
 def returned(c,old,new,f,box):
     cols=NOTEITEM.split(',')
     c.execute('SELECT '+NOTEITEM+' FROM notasventaart WHERE NotaVenta=%s',(old,))
     result=[]
     for values in c.fetchall():
-        item=dict(zip(cols,values))
+        item=record(cols,values)
         k=item['Articulo']
         check(item['Bodega']==item['Cant']==1 and not item['Servicio'] and
               row(c,"SELECT CantVendida FROM facturasdet WHERE Factura=%s AND Articulo=%s",f,k)[0]>=1,'item')
@@ -78,7 +82,7 @@ def credit(c,p,old,kind,amount,tax,now):
     check(row(c,"""SELECT COUNT(*) FROM pgdocumentospreimp FORCE INDEX(Preimpreso)
          WHERE TipoDocumento='NCE' AND Serie=0 AND Terminal=1 AND Preimpreso=%s""",idx)==(0,),'NCE duplicate')
     cols=NOTES.split(',')
-    v=dict(zip(cols,row(c,'SELECT '+NOTES+' FROM notasventa WHERE NotaVenta=%s AND Factura=%s AND Anulada=0',old,p['original'])))
+    v=record(cols,row(c,'SELECT '+NOTES+' FROM notasventa WHERE NotaVenta=%s AND Factura=%s AND Anulada=0',old,p['original']))
     check(v['MontoTotal']==amount and v['MontoImptoVenta']==tax and v['TipoNota']==kind,'note original')
     v.update(NotaVenta=n,FechaNota=now,Factura=f,Concepto='ERP78 PRUEBA '+str(old),
              Preimpresos=number,Usuario='ERP78',Estacion=box,FechaActualizacion=now)

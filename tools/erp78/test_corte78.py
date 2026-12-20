@@ -1,9 +1,16 @@
 import unittest
 import uuid
-from corte78 import contract,CASES,CASH
+from corte78 import contract,CASES,CASH,record
 from intercambio import APP,DB,SRC,validate
 
 class CutTest(unittest.TestCase):
+    def test_mariadb_bit_flags_on_return(self):
+        row = record(['Servicio', 'Exento', 'Articulo', 'Descripcion'],
+                     [b'\x00', b'\x01', 123, 'item'])
+        self.assertFalse(row['Servicio'])
+        self.assertEqual(row, dict(Servicio=0, Exento=1, Articulo=123, Descripcion='item'))
+        self.assertEqual(record(['Servicio', 'Detalle'], [0, None]), dict(Servicio=0, Detalle=None))
+
     def test_cases(self):
         self.assertEqual(len(CASES),23)
         self.assertEqual(set(CASH),{k for k,v in CASES.items() if not v[4]})
