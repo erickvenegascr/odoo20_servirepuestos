@@ -57,6 +57,27 @@ class Movements(unittest.TestCase):
                 apply_event(m,obs)
             write.assert_not_called()
 
+    def test_price_lookup_is_a_bounded_read(self):
+        from canal import inspect_read
+        from contextlib import nullcontext
+        from types import ModuleType
+        fake = ModuleType('tools.stage1_gateway')
+        fake.CatalogSource = fake.assert_copy_grants = fake.COMMERCIAL = None
+        src = MagicMock()
+        src.rows.return_value = [dict(k=13, qty=5, held=2, wh=5)]
+        payload = dict(action='test.erp.v1', database=DB, source=SRC, company=1,
+                       currency='CRC', run='ERP78', op='consulta', check='price78', keys=[13])
+        with patch.dict('sys.modules', {'tools.stage1_gateway': fake}), patch('retorno.reader', return_value=nullcontext(src)):
+            reply = inspect_read({'payload':payload}, {})
+            self.assertEqual(reply['stock'], src.rows.return_value)
+            self.assertTrue(reply['verified'])
+            self.assertTrue(src.rows.call_args.args[0].startswith('SELECT '))
+            self.assertEqual(src.rows.call_args.args[1], ((13,),))
+            for bad in [dict(keys=[True]), dict(keys=[]), dict(keys=[13,13]), dict(sql='x')]:
+                with self.assertRaises(ValueError):
+                    inspect_read({'payload':dict(payload, **bad)}, {})
+            src.rows.assert_called_once()
+
     def test_input_read(self):
         for values in [[True],[],[2,2],[2,1],list(range(1,102))]:
             with self.assertRaises(ValueError):

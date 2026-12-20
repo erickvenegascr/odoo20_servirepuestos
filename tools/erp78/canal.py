@@ -16,7 +16,7 @@ def inspect_read(m, cfg):
     from tools.stage1_gateway import CatalogSource, assert_copy_grants, COMMERCIAL
     p=m['payload']
     key=p['check']
-    if key=='stock78':
+    if key in ('stock78', 'price78'):
         from movimiento import snapshot
         return snapshot(cfg,p)
     if key in ('ventas_dia','clientes','articulos'):
