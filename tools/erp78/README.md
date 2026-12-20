@@ -172,6 +172,12 @@ Las lecturas de numeración en InnoDB comparten una instantánea y se
 contrastan con una observación independiente de Windows. Si las lecturas
 difieren, repetir el diagnóstico sin reenviar la venta.
 
+La consulta de cuentas de «Verificar tres canales en paralelo» suma por
+cliente las ventas aplicadas, con sus cobros y notas. No incluye prefacturas
+ni anulaciones. Muestra por separado el saldo de la primera venta de Odoo.
+Exige coherencia entre el conjunto de documentos leído por ODBC, el leído
+por SQL y la deuda del cliente en ambos. Se limita a 20 documentos del lote.
+
 ## Verificación local sin conexión
 
 Con las dependencias del gateway instaladas, ejecutar desde la raíz del repositorio.

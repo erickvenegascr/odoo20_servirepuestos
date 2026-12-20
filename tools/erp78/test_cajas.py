@@ -89,3 +89,54 @@ class TestCases(unittest.TestCase):
         self.assertNotIn('OUTSIDE_TEST',msg)
         self.assertIn('identidad distinta',msg)
         self.assertEqual(src.rows.call_count,1)
+
+
+class AccountReport(unittest.TestCase):
+    def setUp(self):
+        self.rows = [
+            dict(Cliente='T26OD', Factura=1864115, PedidoCliente='ERP78V', MontoTotal=2373,
+                 MontoCancelado=373, Impresiones=1, vendida=1, anulada=0, notes=0, debt=2000)]
+        self.rows.extend([dict(self.rows[0], Factura=1864116, PedidoCliente='ERP78RT',
+                               MontoCancelado=0, Impresiones=0, vendida=0),
+                          dict(self.rows[0], Factura=1864117, PedidoCliente='SGA78RT',
+                               MontoTotal=2398, MontoCancelado=0, Cliente='T261A', debt=0, anulada=1)])
+
+    def verify(self, debt=2000, sales=None):
+        from cajas import account_report
+        src = MagicMock()
+        src.rows.return_value = self.rows
+        data = dict(customers=[dict(Cliente=k,MontoDeuda=v)
+                               for k,v in [('T26OD',debt),('T261A',0),('T261B',0)]],
+                    sales=self.rows if sales is None else sales)
+        result = account_report(src,data)
+        self.assertEqual(src.rows.call_count,1)
+        self.assertTrue(src.rows.call_args.args[0].startswith('SELECT '))
+        return result
+
+    def test_exclude_drafts_and_voids(self):
+        msg = self.verify()
+        self.assertIn('T26OD · aplicadas 1 · deuda ₡2,000.00', msg)
+        self.assertIn('T261A · aplicadas 0 · deuda ₡0.00', msg)
+
+    def test_second_sale_preserves_individual_balance_and_includes_signed_notes(self):
+        self.rows[1].update(vendida=1, Impresiones=2)
+        for notes in (0,-100,150):
+            debt = 4373 + notes
+            self.rows[1].update(notes=notes, debt=debt)
+            self.rows[0].update(debt=debt)
+            msg = self.verify(debt)
+            self.assertIn('1864115 saldo ₡2,000.00', msg)
+            self.assertIn(f'T26OD · aplicadas 2 · deuda ₡{debt:,.2f}', msg)
+
+    def test_reject_partial_inconsistent_or_duplicate_rows(self):
+        with self.assertRaisesRegex(ValueError,'observation'):
+            self.verify(sales=[dict(r,MontoCancelado=1) for r in self.rows])
+        self.rows[1].update(vendida=1)
+        with self.assertRaisesRegex(ValueError,'partial'):
+            self.verify()
+        self.rows[1].update(Impresiones=1)
+        with self.assertRaisesRegex(ValueError,'reconciliation'):
+            self.verify()
+        self.rows.append(self.rows[0])
+        with self.assertRaisesRegex(ValueError,'observation'):
+            self.verify()

@@ -147,3 +147,43 @@ def case_report(src, series, observed):
         return 'Exceso de preimpresos para los casos de caja. Revisar manualmente.'
     return '\n'.join(describe_case(d,[p for p in prints if p['number']==d['number']],series,observed)
                      for d in docs)
+
+
+def account_report(src, observed):
+    """Compare the three test accounts, including concurrent sales but no drafts."""
+    from decimal import Decimal
+    rows = src.rows("""SELECT f.Cliente, f.Factura, f.PedidoCliente, f.MontoTotal,
+            f.MontoCancelado, f.Impresiones, f.FechaVenta IS NOT NULL vendida,
+            f.Anulada+0 anulada, f.MontoNotas notes, c.MontoDeuda debt
+        FROM facturas f JOIN clientes c USING(Cliente)
+        WHERE f.Cliente IN ('T26OD','T261A','T261B') ORDER BY f.Factura LIMIT 21""")
+    check(0 < len(rows) == len(observed['sales']) <= 20, 'account scope')
+    codes = ('T26OD','T261A','T261B')
+    debts = {x['Cliente']: x['MontoDeuda'] for x in observed['customers']}
+    check(len(observed['customers']) == 3 and set(debts) == set(codes), 'customers')
+    fields = ('Cliente','Factura','PedidoCliente','MontoTotal','MontoCancelado',
+              'Impresiones','vendida','anulada')
+    totals = {code: Decimal(0) for code in codes}
+    applied = {code: 0 for code in codes}
+    seen = set()
+    original = None
+    for row, obs in zip(rows, observed['sales']):
+        code, number = row['Cliente'], row['Factura']
+        check(code in totals and number not in seen and row['debt'] == debts[code]
+              and all(row[k] == obs[k] for k in fields), 'account observation changed')
+        seen.add(number)
+        if row['anulada']:
+            continue
+        check(bool(row['vendida']) == bool(row['Impresiones']), 'partial posting')
+        if not row['vendida']:
+            continue
+        amount = (Decimal(str(row['MontoTotal'])) - Decimal(str(row['MontoCancelado']))
+                  + Decimal(str(row['notes'])))
+        if (code, number, row['PedidoCliente']) == ('T26OD', 1864115, 'ERP78V'):
+            original = amount
+        totals[code] += amount
+        applied[code] += 1
+    check(original is not None and all(totals[c] == Decimal(str(debts[c])) for c in codes),
+          'account reconciliation')
+    return ' · '.join([f'1864115 saldo ₡{original:,.2f}'] + [
+        f'{c} · aplicadas {applied[c]} · deuda ₡{totals[c]:,.2f}' for c in codes])

@@ -26,16 +26,8 @@ def inspect_read(m, cfg):
             assert_copy_grants(c.fetchall())
         check(src.rows('SELECT DATABASE() db')[0]['db']==COMMERCIAL==s['db'], 'scope')
         if key=='cuenta':
-            r=src.rows("""SELECT f.MontoTotal total,f.MontoCancelado pagado,
-              f.MontoTotal-f.MontoCancelado+f.MontoNotas saldo,c.MontoDeuda deuda
-              FROM facturas f JOIN clientes c USING(Cliente)
-              WHERE f.Factura=1864115 AND f.Cliente='T26OD' AND f.PedidoCliente='ERP78V'
-              AND f.Anulada=0 AND f.Impresiones>0""")[0]
-            x=next(x for x in s['sales'] if x['Factura']==1864115)
-            customer=next(x for x in s['customers'] if x['Cliente']=='T26OD')
-            check(r['saldo']==r['deuda']==customer['MontoDeuda'] and x['MontoTotal']==r['total']
-                  and x['MontoCancelado']==r['pagado'],'debt')
-            note='Cliente T26OD · saldo ₡{:,.2f}'.format(r['saldo'])
+            from cajas import account_report
+            note=account_report(src,s)
         elif key=='proveedor':
             r=src.rows("""SELECT f.MontoDeudaReal saldo,p.MontoDeuda deuda
                 FROM cuentaspagar f JOIN proveedores p USING(Proveedor)
