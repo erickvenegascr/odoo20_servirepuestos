@@ -239,6 +239,9 @@ NOTES='NotaVenta,TipoNota,FechaNota,Factura,Cliente,ClienteNomb,PorcFactura,Porc
 NOTEITEM='NotaVenta,PorMayor,Articulo,Consec,Bodega,Cant,DesctoAplicado,ArticuloNomb,Exento,TipoIVA,IVA,Exonera,Servicio,CostoUnit,PrecioUnit,Factura'
 NEW_ADD={'notasventa':NOTES,'notasventaart':NOTEITEM,'facturas':'Cuotas,PorcInteres,Interes','facturasformapago':'Intereses'}
 NEW_EDIT={'pgconsecutivos':'NotaVenta','pgestaciones':'UltNumNotaCredElec','facturas':'MontoNotas,FechaSaldoCero','facturasformapago':'Intereses,PagoExtra,FechaCancel'}
+REFUND_EDIT={'cobros':'MontoTotal','cobrosdocumentos':'Monto','cobrosfacturas':'MontoCancelado'}
+
+
 def extend(orig, extra):
     return dict(orig,**{t:orig[t]+','+v if t in orig else v for t,v in extra.items()})
 
@@ -249,10 +252,11 @@ def scope(c):
     rules=c.fetchall()
     c.erp78_movements=any('.'+MOVEMENT+' ' in r[0].replace(chr(96),'') for r in rules)
     c.erp78_finance=any('.notasventa ' in r[0].replace(chr(96),'') for r in rules)
+    c.erp78_returns=any('.cobros ' in r[0].replace(chr(96),'') and 'UPDATE' in r[0] for r in rules)
     try:
         if c.erp78_finance:
             check(c.erp78_movements,'stock')
-            grants(rules,ONLY|{MOVEMENT,'notasventa','notasventaart'},extend(STOCK_ADD,NEW_ADD),extend(STOCK_EDIT,NEW_EDIT))
+            grants(rules,ONLY|{MOVEMENT,'notasventa','notasventaart'},extend(STOCK_ADD,NEW_ADD),extend(STOCK_EDIT,dict(NEW_EDIT,**REFUND_EDIT) if c.erp78_returns else NEW_EDIT))
         elif c.erp78_movements:
             grants(rules, ONLY|{MOVEMENT}, STOCK_ADD, STOCK_EDIT)
         else:
