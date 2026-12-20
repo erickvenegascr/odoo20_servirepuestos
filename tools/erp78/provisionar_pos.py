@@ -17,8 +17,8 @@ USER = 'erp78pos'
 FILE = Path('/etc/sga-gateway-pruebas/erp78pos.key')
 BACKUP = '/var/backups/sga-gateway-pruebas/erp78/pos-44426998'
 ADD = dict(CASH,
-    facturas=INSERTS['facturas']+',FechaVenta,Impresiones,Aprobada,Preimpresos,MontoCancelado,PorcInteresMor,CodActividad,FechaCancelado',
-    facturasdet=INSERTS['facturasdet']+',TipoIVA',
+    facturas=INSERTS['facturas']+',FechaVenta,Impresiones,Aprobada,Preimpresos,MontoCancelado,PorcInteresMor,CodActividad,FechaCancelado,DesctoGravable,SubtotalExento,DesctoExento,PorcExento',
+    facturasdet=INSERTS['facturasdet']+',TipoIVA,DesctoAplicado,Exento,Exonera',
     facturasformapago=INSERTS['facturasformapago']+',MontoCuota,MontoPrincipal,MontoCancelado',
     pgdocumentospreimp='TipoDocumento,Documento,Preimpreso,Serie,Terminal,Clave,FechaImpresion,MontoPreimpreso,SubtotalGravable,Usuario,Estacion,FechaActualizacion')
 EDIT = {
@@ -39,8 +39,8 @@ def backup(secret):
     path = Path(BACKUP)
     assert D == 'pruebas_sgadata' and R == 'pruebas_e2e_261219.erp78_receipt'
     limits = {
-        'clientes':"Cliente IN ('T261A','T26OD')", 'pgestaciones':'Estacion IN (1,2,4)',
-        'artsservs':'Articulo=272', 'articulosbodegas':'Articulo=272 AND Bodega=1',
+        'clientes':"Cliente IN ('T261A','T26OD','T261B','02475','09042')", 'pgestaciones':'Estacion IN (1,2,4)',
+        'artsservs':'Articulo IN (272,1749,12902,36949,34883,35756,3097)', 'articulosbodegas':'Articulo IN (272,1749,12902,36949,34883,35756,3097) AND Bodega=1',
         'pgconsecutivos':'Llave=0', 'facturas':'Factura>=1864115', 'facturasdet':'Factura>=1864115',
         'facturasformapago':'Factura>=1864115', 'cobros':'Cobro>=737361', 'cobrosdocumentos':'Cobro>=737361',
         'cobrosfacturas':'Cobro>=737361', 'pgdocumentospreimp':"TipoDocumento IN ('FEL','TEL') AND Documento>=1864115"}

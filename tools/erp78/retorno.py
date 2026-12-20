@@ -62,7 +62,7 @@ def sales_details(src, sales):
     result={r['number']:dict(number=r['number'],seller=r['seller'],days=r['days'],base=r['base'],
                 tax=r['tax'],paid=r['paid'],notes=r['notes'],lines=[],print=None) for r in sales}
     for x in lines:
-        check(x['code'] in (272,1749),'item')
+        check(type(x['code']) is int and 0<x['code']<2**31,'item')
         result[x['number']]['lines'].append([x['code'],x['qty'],x['price']])
     for x in prints:
         item=result[x['number']]
@@ -76,7 +76,7 @@ def sales_details(src, sales):
                 row[k] in (0,None) for k in ('copies','sold','voided','total','paid','notes','tax','base')):
             del result[row['number']]
             continue
-        check(1<=len(item['lines'])<=20 and item['seller'] in ('034','044'),'details')
+        check(1<=len(item['lines'])<=20 and isinstance(item['seller'],str) and 0<len(item['seller'])<=5 and item['seller'].isprintable(),'details')
     return list(result.values())
 
 
@@ -106,7 +106,7 @@ def project(d,cfg):
             ref=y['ref'] or ''
             odoo=(y['number']==1864115 and ref=='ERP78V') or (
                 ref=='ERP78RT' and y['code']=='T26OD' and y['author']==1) or (
-                ref in ('POS78F1','POS78F2','POS78T1','POS78T2') and y['author']==1)
+                (ref in ('POS78F1','POS78F2','POS78T1','POS78T2') or (len(ref)==9 and ref[0]=='P' and ref[1:].isdigit())) and y['author']==1)
             docs.append(['venta',y['number'],y['code'],status,y['total'],y['due'] if sold else None,
                          'Odoo' if odoo else 'SGA',ref])
         for x in s['bills']:

@@ -1,4 +1,5 @@
-"""Four POS fixtures. Never allocate outside the isolated test ledger."""
+"""Order and POS contract, retaining the original fixture receipts. Never allocate outside the isolated test ledger."""
+from decimal import Decimal, ROUND_HALF_UP
 import datetime as dt
 import hashlib
 import json
@@ -14,7 +15,106 @@ BOX = {1: ('T26OD', 'ERP78 CLIENTE ODOO'), 2: ('T261A', 'E2E261219 CLIENTE A')}
 SERIES = {0: ('TEL', 'UltNumTiqueteElec', '0010000104'), 30: ('FEL', 'UltNumFacturaElec', '0010000101')}
 
 
+def order_contract(mid,p):
+    pre=p['op']=='so78'
+    fields=set('action database source company currency run op date model id order ref box code seller items net tax total balance days'.split())
+    if 'series' in p:
+        check(p['series'] in ('FEL','TEL'),'series')
+        fields.add('series')
+    check(set(p)==fields|(set() if pre else {'uuid','origin','native'}),'fields')
+    check(all(type(p[k]) is int for k in ('box','id','days','company')) and p['box'] in (1,2)
+          and 0<=p['days']<=360 and p['id']>0 and p['model']==('sale.order' if pre else 'pos.order'),'operation')
+    if not pre:
+        check(str(uuid.UUID(p['uuid']))==p['uuid'] and type(p['native']) is int
+              and type(p['origin']) is int and min(p['native'],p['origin'])>0,'origin')
+    order_id=p['id' if pre else 'origin']
+    check(order_id<10**8 and p['ref']==f'P{order_id:08d}'
+          and mid==str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+('SO' if pre else '')+p['ref'])), 'order reference')
+    for k,n in [('order',30),('seller',5),('code',5)]:
+        check(isinstance(p[k],str) and 0<len(p[k])<=n and p[k].isprintable() and p[k]==p[k].strip(),'code')
+    def money(v):
+        check(type(v) in (int,float) and 0<=v<=100000000 and round(v,2)==v,'amount')
+        return Decimal(str(v))
+    check(isinstance(p['items'],list) and 1<=len(p['items'])<=20,'items')
+    net=vat=Decimal(0)
+    last=0
+    for k,q,u,d,t,i,x,auth in p['items']:
+        check(type(k) is type(q) is int and last<k<2**31 and 1<=q<=999 and money(u)>0,'article')
+        check(0<=money(d)<100 and t in TARIFF and money(i)+money(x)==TARIFF[t]
+              and ((not x and auth=='') or (x and not i and isinstance(auth,str) and len(auth)==2)),'tax')
+        base=q*money(u)*(1-money(d)/100)
+        net+=base
+        vat+=base*money(i)/100
+        last=k
+    net=net.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
+    tax=vat.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
+    check(money(p['net'])==net and money(p['tax'])==tax and money(p['total'])==net+tax
+          and money(p['balance'])==(net+tax if p['days'] else 0),'totals')
+
+
+TARIFF={'01':0,'02':1,'03':2,'04':4,'06':4,'07':8,'08':13,'09':Decimal('0.5'),'10':0,'11':0}
+
+
+def breakdown(p):
+    g=e=gd=ed=0
+    for k,q,u,d,t,i,x,auth in p['items']:
+        if i or x:
+            g+=q*u
+            gd+=q*u*d/100
+        else:
+            e+=q*u
+            ed+=q*u*d/100
+    return tuple(round(n,4) for n in (g,e,gd,ed))
+
+
+def inspect_order(c,p,pre):
+    code=p['code']
+    name,credit,limit,before,ex,kind,doc=row(c,"""SELECT ClienteNomb,TipoCredito,LimiteCredito,MontoDeuda,ROUND(Exento,6),TipoExonera,(LENGTH(TRIM(NumExonera))>0 AND LENGTH(TRIM(InstitExonera))>0 AND FechaExonera IS NOT NULL)
+        FROM clientes WHERE Cliente=%s FOR UPDATE""",code)
+    check(name and (not p['days'] or (credit==p['days'] and before+p['balance']<=limit))
+          and abs(before-(debt(c,code) or 0))<0.005,'customer')
+    check(row(c,'SELECT COUNT(*) FROM clientesvendedores WHERE Cliente=%s AND Vendedor=%s',
+              code,p['seller'])==(1,), 'customer seller')
+    check(row(c,'SELECT COUNT(*) FROM facturas WHERE Cliente=%s AND PedidoCliente=%s',code,p['ref'])
+          ==(0 if pre else 1,), 'reference')
+    items=[]
+    for k,q,u,d,t,i,x,auth in p['items']:
+        check((not ex and not x) or (ex and x==round(ex*100,2) and doc and auth==kind),'exemption')
+        item,cost,qty,reserved=row(c,"""SELECT ArticuloNomb,CostoUnit,CantDisponible,CantFacturada
+            FROM artsservs WHERE Articulo=%s AND Retenido=0 AND TipoIVA=%s AND ABS(IVA-%s)<0.000001
+            AND Exento=%s AND Servicio=0 AND Combo=0 AND PorLote=0 FOR UPDATE""",k,t,(i+x)/100,int(not(i+x)))
+        check((qty-reserved>=q if pre else qty>=reserved>=q) and row(c,"""SELECT Cant FROM articulosbodegas
+              WHERE Articulo=%s AND Bodega=1 AND Deshabilitado=0 FOR UPDATE""",k)==(qty,), 'stock')
+        items.append((k,q,u,item,cost,qty,d,t,i,x))
+    return name,before,items
+
+
+def reserve_order(c,p,s):
+    prev, = row(c,'SELECT Factura FROM pgconsecutivos WHERE Llave=0 FOR UPDATE')
+    check(prev==s['seq'][0]['Factura'] and row(c,'SELECT MAX(Factura) FROM facturas')==(prev,), 'internal')
+    name,before,items=inspect_order(c,p,True)
+    now,=row(c,'SELECT NOW()')
+    check(now.date()==dt.date.fromisoformat(p['date']), 'order day')
+    audit=('ERP78',p['box'],now)
+    f=prev+1
+    mutate(c,'UPDATE pgconsecutivos SET Factura=%s WHERE Llave=0 AND Factura=%s',f,prev)
+    g,e,gd,ed=breakdown(p)
+    add(c,'facturas',f,0,p['code'],name,p['seller'],now,p['ref'],p['days'],0.13,p['order'],
+        g,p['tax'],p['total'],*audit,None,0,1,None,0,0.36 if p['days'] else 0,'504003',None,
+        gd,e,ed,int(any(r[6] for r in p['items'])))
+    for k,q,u,item,cost,_,d,t,i,x in items:
+        add(c,'facturasdet',f,1,k,1,q,item,i/100,cost,u,t,d/100,int(not (i+x)),x/100)
+        mutate(c,'UPDATE artsservs SET CantFacturada=CantFacturada+%s WHERE Articulo=%s',q,k)
+    add(c,'facturasformapago',f,p['days'] or 1,1,1,*audit,0,0,0)
+    check(row(c,'SELECT FechaVenta,Impresiones,Preimpresos,DigitalConsec FROM facturas WHERE Factura=%s',f)
+          ==(None,0,None,0),'pre')
+    return dict(odoo=p['id'],order=p['order'],native=f,code=p['code'],ref=p['ref'],total=p['total'],
+                status='prefactura',debt=before,series=p.get('series'),items=p['items'],seller=p['seller'],box=p['box'],days=p['days'])
+
+
 def contract(mid, p):
+    if 'items' in p:
+        return order_contract(mid,p)
     pre = p['op']=='so78'
     extra = set() if pre else {'uuid','origin','native'}
     check(set(p) == set('action database source company currency run op date model id order ref box code seller article quantity net tax total balance days'.split()) | extra, 'fields')
@@ -41,7 +141,16 @@ def session():
 def scope(c):
     check(row(c,'SELECT DATABASE(),CURRENT_USER()')==(D,USER+'@127.0.0.1'),'writer')
     c.execute('SHOW GRANTS FOR CURRENT_USER()')
-    grants(c.fetchall(), ONLY, ADD, EDIT)
+    rules=c.fetchall()
+    try:
+        grants(rules, ONLY, ADD, EDIT)
+        c.erp78_extended=True
+    except ValueError:
+        # Original writer can only accept a full-rate sale with no discount.
+        limited=dict(ADD,facturas=ADD['facturas'].split(',DesctoGravable')[0],
+                     facturasdet=ADD['facturasdet'].split(',DesctoAplicado')[0])
+        grants(rules, ONLY, limited, EDIT)
+        c.erp78_extended=False
     c.execute("SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'")
     c.execute('SET SESSION innodb_lock_wait_timeout=3')
 
@@ -53,7 +162,8 @@ def debt(c, code):
 
 def allocate(c, p, seq):
     box, days = p['box'], p['days']
-    kind, col, prefix = SERIES[days]
+    series=p.get('series') or ('FEL' if days else 'TEL')
+    kind, col, prefix = SERIES[30 if series=='FEL' else 0]
     f, r = row(c,'SELECT Factura,Cobro FROM pgconsecutivos WHERE Llave=0 FOR UPDATE')
     check((f,r)==(seq['Factura'],seq['Cobro']) and row(c,'SELECT MAX(Factura) FROM facturas')==(f,),
           'internal counters')
@@ -78,10 +188,19 @@ def allocate(c, p, seq):
 
 def add(c, table, *args):
     check(len(args)==len(ADD[table].split(',')),'columns '+table)
-    mutate(c,'INSERT INTO '+table+' ('+ADD[table]+') VALUES ('+','.join(['%s']*len(args))+')',*args)
+    columns=ADD[table].split(',')
+    if not c.erp78_extended and table in ('facturas','facturasdet'):
+        count=4 if table=='facturas' else 3
+        check(not any(args[-count:]) and (table!='facturasdet' or args[-count-1]=='08'),
+              'extra columns unavailable')
+        columns=columns[:-count]
+        args=args[:-count]
+    mutate(c,'INSERT INTO '+table+' ('+','.join(columns)+') VALUES ('+','.join(['%s']*len(args))+')',*args)
 
 
 def reserve(c,p,s):
+    if 'items' in p:
+        return reserve_order(c,p,s)
     code, box, days = p['code'], p['box'], p['days']
     seq=s['seq'][0]
     prev, = row(c,'SELECT Factura FROM pgconsecutivos WHERE Llave=0 FOR UPDATE')
@@ -102,8 +221,8 @@ def reserve(c,p,s):
     audit=('ERP78',box,now)
     mutate(c,'UPDATE pgconsecutivos SET Factura=%s WHERE Llave=0 AND Factura=%s',f,prev)
     add(c,'facturas',f,0,code,name,'044',now,p['ref'],days,iva,p['order'],2100,273,2373,*audit,
-        None,0,1,None,0,0.36 if days else 0,'504003',None)
-    add(c,'facturasdet',f,1,272,1,1,item,iva,cost,2100,'08')
+        None,0,1,None,0,0.36 if days else 0,'504003',None,0,0,0,0)
+    add(c,'facturasdet',f,1,272,1,1,item,iva,cost,2100,'08',0,0,0)
     add(c,'facturasformapago',f,days or 1,1,1,*audit,0,0,0)
     mutate(c,'UPDATE artsservs SET CantFacturada=CantFacturada+1 WHERE Articulo=272')
     check(row(c,'SELECT FechaVenta,Impresiones,Preimpresos,DigitalConsec FROM facturas WHERE Factura=%s',f)
@@ -112,7 +231,66 @@ def reserve(c,p,s):
                 status='prefactura',debt=int(before))
 
 
+def settle_order(c, p, s):
+    code, box, days = p['code'], p['box'], p['days']
+    ref, paid = p['ref'], p['total']-p['balance']
+    check(row(c,'SELECT CURRENT_DATE()')[0]==dt.date.fromisoformat(p['date']), 'day')
+    saved, = row(c,'SELECT receipt FROM '+R+' WHERE op=%s FOR UPDATE','SO'+ref)
+    so=json.loads(saved)
+    check((so['native'],so['odoo'],so['order'],so['code'],so['ref'],so['status'])==
+          (p['native'],p['origin'],p['order'],code,ref,'prefactura'), 'origin')
+    result = allocate(c,p,s['seq'][0])
+    f, r = result['native'], result['receipt']
+    check(so.get('series')==p.get('series') and all(so[k]==p[k] for k in ('items','seller','box','days','total')),'changed')
+    name,before,items=inspect_order(c,p,False)
+    now, = row(c,'SELECT NOW()')
+    audit = ('ERP78',box,now)
+    g,e,gd,ed=breakdown(p)
+    check(row(c,"""SELECT Cliente,PedidoCliente,Observaciones,Estacion,TipoCredito FROM facturas
+        WHERE Factura=%s AND Usuario='ERP78' AND Anulada=0 AND FechaVenta IS NULL AND Impresiones=0
+        AND ABS(DesctoGravable-%s)<0.0001 AND SubtotalExento=%s AND ABS(DesctoExento-%s)<0.0001
+        AND PorcExento=%s AND Vendedor=%s AND Preimpresos IS NULL AND MontoTotal=%s AND MontoCancelado=0
+        AND MontoImptoVenta=%s AND SubtotalGravable=%s AND MontoNotas=0 AND EnUso=0 AND DigitalConsec=0
+        AND DigitalClave IS NULL AND DigitalEnviaCliente=0 FOR UPDATE""",f,gd,e,ed,int(any(r[6] for r in p['items'])),p["seller"],p["total"],p["tax"],g)==(code,ref,p['order'],box,days),'pending')
+    c.execute("""SELECT Articulo,CantVendida,PrecioUnit,TipoIVA,ROUND(DesctoAplicado*100,2),ROUND(IVA*100,2),
+              ROUND(Exonera*100,2),Exento+0 FROM facturasdet WHERE Factura=%s
+              ORDER BY Articulo FOR UPDATE""",(f,))
+    check(list(c.fetchall())==[(k,q,u,t,d,i,x,int(not (i+x))) for k,q,u,d,t,i,x,auth in p['items']] and
+          row(c,'SELECT COUNT(*) FROM facturasdet WHERE Factura=%s',f)==(len(items),),'pending lines')
+    check(row(c,"""SELECT COUNT(*) FROM pgdocumentospreimp FORCE INDEX(PRIMARY)
+          WHERE TipoDocumento IN ('FAC','FEL','TEL') AND Documento=%s""",f)==(0,), 'existing preprint')
+    mutate(c,"""UPDATE facturas SET FechaVenta=NOW(),Impresiones=1,Preimpresos=%s,
+          MontoCancelado=%s,FechaCancelado=%s,FechaActualizacion=NOW()
+          WHERE Factura=%s AND Impresiones=0 AND FechaVenta IS NULL""",result['number'],paid,None if days else now,f)
+    mutate(c,"""UPDATE facturasformapago SET MontoCuota=%s,MontoPrincipal=%s,MontoCancelado=%s
+          WHERE Factura=%s AND Cuota=1 AND Dias=%s AND MontoCuota=0 AND MontoPrincipal=0 AND MontoCancelado=0""",
+          p['total'],p['total'],paid,f,days or 1)
+    add(c,'pgdocumentospreimp',result['kind'],f,result['sequence'],0,1,result['number'],now,p['total'],round(g-gd,4),*audit)
+    if r:
+        add(c,'cobros',r,code,now,now,1,paid,ref,*audit)
+        add(c,'cobrosdocumentos',r,'E','EFEC','Efectivo',1,paid)
+        add(c,'cobrosfacturas',r,f,paid)
+    for k,q,u,item,cost,qty,d,t,i,x in items:
+        mutate(c,'UPDATE articulosbodegas SET Cant=Cant-%s,FechaUltVenta=NOW() WHERE Articulo=%s AND Bodega=1',q,k)
+        mutate(c,'UPDATE artsservs SET CantDisponible=CantDisponible-%s,CantFacturada=CantFacturada-%s,FechaUltVenta=NOW() WHERE Articulo=%s',q,q,k)
+    after = debt(c,code)
+    check(abs(after-before-p['balance'])<0.005, 'balance')
+    mutate(c,"""UPDATE clientes SET MontoDeuda=%s,FechaUltVenta=NOW(),
+                FechaUltPago=IF(%s,NOW(),FechaUltPago) WHERE Cliente=%s AND MontoDeuda=%s""",
+           after, int(bool(r)),code,before)
+    check(row(c,"""SELECT MontoTotal,MontoCancelado,DigitalConsec,DigitalEnviaCliente+0,
+          DigitalClave IS NULL,DigitalEmail IS NULL,Preimpresos FROM facturas WHERE Factura=%s""",f)
+          ==(p["total"],paid,0,0,1,1,result['number']),'neutrality')
+    check(row(c,"""SELECT Documento,Clave FROM pgdocumentospreimp FORCE INDEX (Preimpreso)
+          WHERE TipoDocumento=%s AND Serie=0 AND Terminal=1 AND Preimpreso=%s""",
+          result['kind'],result['sequence'])==(f,result['number']), 'uniqueness')
+    result.update(debt=round(after,4),stock=[[k,qty-q] for k,q,u,item,cost,qty,d,t,i,x in items])
+    return result
+
+
 def create(c, p, s):
+    if 'items' in p:
+        return settle_order(c,p,s)
     code, box, days = p['code'], p['box'], p['days']
     ref, paid = p['ref'], p['total']-p['balance']
     check(row(c,'SELECT CURRENT_DATE()')[0]==dt.date.fromisoformat(p['date']), 'day')
@@ -195,6 +373,19 @@ def apply_event(m,observed):
 
 
 def confirm(p,r,s):
+    if 'items' in p and p['code'] not in ('T26OD','T261A','T261B'):
+        # Windows only exposes its synthetic sample and the global counters.
+        # Re-read the acknowledged primary key on a distinct connection.
+        paid=0 if p['op']=='so78' else p['total']-p['balance']
+        check(s['db']==D and s['seq'][0]['Factura']>=r['native'],'ODBC internal')
+        with session() as db, db.cursor() as c:
+            scope(c)
+            check(row(c,"""SELECT Cliente,PedidoCliente,MontoTotal,MontoCancelado,Impresiones,DigitalClave IS NULL
+                   FROM facturas WHERE Factura=%s AND Usuario='ERP78' AND Anulada=0 AND DigitalConsec=0""",
+                   r['native'])==(p['code'],p['ref'],p['total'],paid,int(p['op']=='pos78'),1),'cross check')
+            if r.get('receipt'):
+                check(s['seq'][0]['Cobro']>=r['receipt'] and row(c,'SELECT MontoCancelado FROM cobrosfacturas WHERE Factura=%s AND Cobro=%s',r['native'],r['receipt'])==(paid,),'receipt')
+        return {p['op']:r,'native':r['native'],'detail':p['ref']+' · SGA '+str(r['native'])}
     sale = [x for x in s['sales'] if x['Factura']==r['native']]
     if p.get('op')=='so78':
         check(len(sale)==1 and not sale[0]['vendida'] and not sale[0]['Impresiones']
@@ -209,4 +400,3 @@ def confirm(p,r,s):
                   and x['MontoTotal']==p['total'] for x in s['receipts']), 'odbc receipt')
     check(any(x['Cliente']==p['code'] and x['MontoDeuda']==r['debt'] for x in s['customers']), 'odbc debt')
     return dict(pos78=r, native=r['native'], detail=f"{p['ref']} · {r['kind']} {r['sequence']} · saldo {p['balance']}")
-

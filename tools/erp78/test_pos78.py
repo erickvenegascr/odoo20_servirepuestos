@@ -40,3 +40,28 @@ class TestPOS(unittest.TestCase):
         s['sales'][0]['MontoCancelado']=0
         with self.assertRaises(ValueError):
             confirm(p,r,s)
+
+    def test_order_lines(self):
+        m=message(2,False)
+        p=m['payload']
+        for k in ['article','quantity']:
+            del p[k]
+        p.update(ref='P00000002',code='02475',seller='06',net=4500,tax=0,total=4500,
+                 items=[[1749,1,5000,10,'08',0,13,'05']])
+        m['message_id']=str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+p['ref']))
+        self.assertEqual(validate(m),'pos78')
+        for diff in [dict(total=4501),dict(box=4),dict(items=[[1749,1,5000,10,'08',0,0,'']]),
+                     dict(items=p['items']*2),dict(origin=3),dict(seller=''),dict(code='')]:
+            with self.assertRaises(ValueError):
+                validate(dict(m,payload=dict(p,**diff)))
+        p.update(items=[[1749,1,5000,2,'08',13,0,'']],tax=637,total=5537,net=4900)
+        self.assertEqual(validate(m),'pos78')
+        p.update(items=[[1749,1,5000,0,'04',4,0,'']],tax=200,total=5200,net=5000)
+        self.assertEqual(validate(m),'pos78')
+        p.update(series='FEL')
+        self.assertEqual(validate(m),'pos78')
+        p.update(series='TEL',days=30,balance=p['total'])
+        self.assertEqual(validate(m),'pos78')
+        p.update(series='NCE')
+        with self.assertRaises(ValueError):
+            validate(m)
