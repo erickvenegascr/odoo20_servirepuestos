@@ -16,6 +16,14 @@ def inspect_read(m, cfg):
     from tools.stage1_gateway import CatalogSource, assert_copy_grants, COMMERCIAL
     p=m['payload']
     key=p['check']
+    if key=='vendedores':
+        from retorno import reader
+        check(set(p)==set('action database source company currency run op check'.split()),'scope')
+        with reader(cfg) as src:
+            sellers=src.rows("""SELECT Vendedor code,TRIM(VendedorNomb) name,Activo+0 active
+                      FROM vendedores ORDER BY Vendedor LIMIT 101""")
+        check(0<len(sellers)<=100 and all(r['code'] and r['name'] and r['active'] in (0,1) for r in sellers),'roster')
+        return dict(detail='Vendedores de la copia SGA',verified=True,sellers=sellers)
     check(key in ('cuenta','proveedor','numeracion') and type(p['step']) is int and p['step'] in (1,2)
           and str(uuid.UUID(p['batch']))==p['batch'], 'verification')
     d=fresh()
@@ -83,6 +91,11 @@ def process(evt, cfg):
         else:
             if op not in ('consulta','ping'):
                 identity(cfg,cli.call('catalog_info'))
+            if op in ('so78','pos78'):
+                from retorno import reader
+                with reader(cfg) as src:
+                    check(src.rows("SELECT Vendedor code FROM vendedores WHERE Activo=1 AND Vendedor=%s",
+                                   (m['payload']['seller'],))==[{'code':m['payload']['seller']}],'inactive seller')
             result=run_one(m,read_copy(cfg))
         if op!='ping':
             result['detail']+=' · WSS'
