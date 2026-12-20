@@ -138,14 +138,24 @@ def session():
         charset='utf8',read_timeout=8,write_timeout=5,connect_timeout=3,autocommit=False)
 
 
+MOVEMENT = 'articulosfisicoaju'
+STOCK_ADD = dict(ADD, articulosfisicoaju='Articulo,Bodega,Fecha,Consec,Referencia,Ajuste,Consumo,CantAjuste,CantAjusteDet,Costo,CostoDet,VariacionCosto,SegContable,Descripcion,Usuario,Estacion,FechaActualizacion')
+STOCK_EDIT = dict(EDIT, pgconsecutivos=EDIT['pgconsecutivos']+',Ajuste')
+
+
 def scope(c):
     check(row(c,'SELECT DATABASE(),CURRENT_USER()')==(D,USER+'@127.0.0.1'),'writer')
     c.execute('SHOW GRANTS FOR CURRENT_USER()')
     rules=c.fetchall()
+    c.erp78_movements=any('.'+MOVEMENT+' ' in r[0].replace(chr(96),'') for r in rules)
     try:
-        grants(rules, ONLY, ADD, EDIT)
+        if c.erp78_movements:
+            grants(rules, ONLY|{MOVEMENT}, STOCK_ADD, STOCK_EDIT)
+        else:
+            grants(rules, ONLY, ADD, EDIT)
         c.erp78_extended=True
     except ValueError:
+        check(not c.erp78_movements,'movement rights')
         # Original writer can only accept a full-rate sale with no discount.
         limited=dict(ADD,facturas=ADD['facturas'].split(',DesctoGravable')[0],
                      facturasdet=ADD['facturasdet'].split(',DesctoAplicado')[0])
