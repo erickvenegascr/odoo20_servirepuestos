@@ -54,15 +54,19 @@ def inspect_read(m, cfg):
                   and any(x['Factura']==r['id'] for x in s['sales']), 'unexpected numbering')
             from retorno import numbers
             start=time.perf_counter()
+            # One InnoDB snapshot even when both tills commit between the reads.
+            with src.connection.cursor() as c:
+                c.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
             series=numbers(src)
             ms=(time.perf_counter()-start)*1000
             note='Últimos contadores · '+ ' · '.join(
                 '%s %d%s' % (kind,a,'' if a==b and qty==1 and taken==0 else ' REVISAR') for kind,(a,b,qty,taken) in series.items())
             note+=' · SQL %.2f ms · sin reservar' % ms
             if p.get('preflight') is True:
-                from cajas import audit, display
+                from cajas import audit, display, case_report
                 tills=audit(src,series)
-                return dict(report(d),detail=note+'\n'+display(tills),series=series,
+                cases=case_report(src,series,s)
+                return dict(report(d),detail='\n'.join((note,display(tills),cases)),series=series,
                             stations=tills,reserved=False)
     return dict(report(d),detail='%s/%s · %s' % (p['step'],2,note))
 

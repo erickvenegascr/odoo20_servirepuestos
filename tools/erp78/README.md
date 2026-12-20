@@ -161,6 +161,17 @@ los anulados. El panel no reserva números ni emite comprobantes. Para probar
 concurrencia en la aplicación se necesita confirmar también cada documento,
 el identificador de la estación y el saldo en ambas interfaces.
 
+El informe coteja tres referencias fijas de pruebas, sin aceptar números
+de factura del solicitante. Exige que coincidan la identidad de cada caso
+y la lectura por ODBC. Presenta por separado la estación de cabecera y
+la del preimpreso. Para ERP78RT se espera la emisión en la 01 y para
+SGA78RT en la 02. SGA78RT2 sirve como control. Si falta un vínculo,
+hay varios preimpresos activos o difieren la serie, el importe o la
+clave, revisar antes de continuar. No se publica la clave electrónica.
+Las lecturas de numeración en InnoDB comparten una instantánea y se
+contrastan con una observación independiente de Windows. Si las lecturas
+difieren, repetir el diagnóstico sin reenviar la venta.
+
 ## Verificación local sin conexión
 
 Con las dependencias del gateway instaladas, ejecutar desde la raíz del repositorio.
