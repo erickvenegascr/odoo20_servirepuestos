@@ -16,6 +16,9 @@ def inspect_read(m, cfg):
     from tools.stage1_gateway import CatalogSource, assert_copy_grants, COMMERCIAL
     p=m['payload']
     key=p['check']
+    if key in ('ventas_dia','clientes','articulos'):
+        from jornada import read_batch
+        return read_batch(cfg, p)
     if key=='vendedores':
         from retorno import reader
         check(set(p)==set('action database source company currency run op check'.split()),'scope')
