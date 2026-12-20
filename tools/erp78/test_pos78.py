@@ -82,3 +82,15 @@ class TestStagingDay(unittest.TestCase):
         del p['original']
         with self.assertRaises(ValueError):
             validate(m)
+
+class TestFinance(unittest.TestCase):
+    def test_schedule(self):
+        from pos78 import FINANCED, schedule
+        self.assertEqual(len(FINANCED),5)
+        for key,(days,total,charge,first) in FINANCED.items():
+            plan=schedule(key)
+            self.assertEqual([d for d,*_ in plan],list(range(30,days+1,30)))
+            self.assertEqual(round(sum(row[1] for row in plan),2),total)
+            self.assertEqual(round(sum(row[3] for row in plan),2),charge)
+            self.assertTrue(all(due==round(principal+fee,2) and min(principal,fee)>0
+                                for d,due,principal,fee in plan))

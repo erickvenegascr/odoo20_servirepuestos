@@ -19,12 +19,41 @@ SERIES = {0: ('TEL', 'UltNumTiqueteElec', '0010000104'), 30: ('FEL', 'UltNumFact
 CREDIT_EXCEPTIONS = {1838027,1838096,1838098,1838240,1838274}
 
 
+FINANCED = {
+    1837995:(90,154202,9202.28,51400.67),1838060:(360,136158,24158.55,11346.50),
+    1838196:(180,15133,1533.48,2522.17),1838252:(270,125627,17654.44,13958.55),
+    1838295:(180,38167,3867.61,6361.17),
+}
+
+
+def schedule(key):
+    # Rebuild the opening instalments before the subsequent prepayments.
+    days,total,interest,first=FINANCED[key]
+    count=days//30
+    principal=round(total-interest,2)
+    accrued=0
+    rows=[]
+    for i in range(1,count+1):
+        due=first if i<count else round(total-first*(count-1),2)
+        charge=round(principal*0.3769/12,2) if i<count else round(interest-accrued,2)
+        part=round(due-charge,2)
+        rows.append([i*30,due,part,charge])
+        principal=round(principal-part,2)
+        accrued=round(accrued+charge,2)
+    return rows
+
+
 def order_contract(mid,p):
     pre=p['op']=='so78'
     fields=set('action database source company currency run op date model id order ref box code seller items net tax total balance days'.split())
     if 'original' in p:
         check(type(p['original']) is int and 1837313<=p['original']<=1838347 and p.get('series') in ('FEL','TEL'),'day')
         fields.add('original')
+        if p['original'] in FINANCED:
+            days,total,charge,_=FINANCED[p['original']]
+            check((p['days'],p['total'],p.get('interest'))==(days,total,charge)
+                  and p.get('plan')==schedule(p['original']),'financing contract')
+            fields.update(('plan','interest'))
     if 'series' in p:
         check(p['series'] in ('FEL','TEL'),'series')
         fields.add('series')
@@ -62,7 +91,7 @@ def order_contract(mid,p):
     tax=vat.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
     if 'original' in p:
         # The staging copy rounds the tax-inclusive ticket to CRC, after discounts.
-        check(abs(money(p['net'])-net)<=1 and money(p['tax'])==tax and money(p['total'])==money(p['net'])+tax
+        check(abs(money(p['net'])-net-money(p.get('interest',0)))<=1 and money(p['tax'])==tax and money(p['total'])==money(p['net'])+tax
               and money(p['balance'])==(money(p['total']) if p['days'] else 0),'rounded totals')
         return
     check(money(p['net'])==net and money(p['tax'])==tax and money(p['total'])==net+tax
@@ -88,8 +117,8 @@ def verify_original(c,p,pre):
     old=p['original']
     prefix=SERIES[30 if p['series']=='FEL' else 0][2]
     check(row(c,"""SELECT Cliente,Vendedor,TipoCredito,LEFT(Preimpresos,10),MontoTotal,ROUND(CAST(MontoImptoVenta AS DECIMAL(20,4)),2)+0e0
-          FROM facturas WHERE Factura=%s AND Anulada=0 AND Interes=0 AND Impresiones>0
-          AND FechaVenta>='2026-10-02' AND FechaVenta<'2026-10-03' FOR UPDATE""",old)
+          FROM facturas WHERE Factura=%s AND Anulada=0 AND Interes=%s AND Impresiones>0
+          AND FechaVenta>='2026-10-02' AND FechaVenta<'2026-10-03' FOR UPDATE""",old,p.get('interest',0))
           ==(p['code'],p['seller'],p['days'],prefix,p['total'],p['tax']),'historical header')
     c.execute("""SELECT Articulo,CantVendida,PrecioUnit,ROUND(DesctoAplicado*100,IF(Factura=1838054,8,5)),TipoIVA,
             ROUND(IVA*100,2),ROUND(Exonera*100,2) FROM facturasdet WHERE Factura=%s ORDER BY Articulo""",(old,))
@@ -119,7 +148,7 @@ def inspect_order(c,p,pre):
     else:
         gap=round((debt(c,code) or 0)-before,4)
     allowed={'00011':708,'10699':65601,'OTR':44907822}.get(code,0) if 'original' in p else 0
-    check(name and (not p['days'] or (credit==p['days'] and (before+p['balance']<=limit or p.get('original') in CREDIT_EXCEPTIONS)))
+    check(name and (not p['days'] or p.get('original') in FINANCED or (credit==p['days'] and (before+p['balance']<=limit or p.get('original') in CREDIT_EXCEPTIONS)))
           and (gap is None or abs(gap-allowed)<0.005),'customer')
     check(row(c,'SELECT COUNT(*) FROM clientesvendedores WHERE Cliente=%s AND Vendedor=%s',
               code,p['seller'])==(1,), 'customer seller')
@@ -153,13 +182,22 @@ def reserve_order(c,p,s):
     f=prev+1
     mutate(c,'UPDATE pgconsecutivos SET Factura=%s WHERE Llave=0 AND Factura=%s',f,prev)
     g,e,gd,ed=breakdown(p)
+    extra=()
+    if 'plan' in p:
+        check(c.erp78_finance and row(c,"SELECT Cuotas,ROUND(PorcInteres,4) FROM facturas WHERE Factura=%s",p['original'])==
+              (len(p['plan']),0.3769),'finance terms')
+        extra=(len(p['plan']),0.3769,p['interest'])
     add(c,'facturas',f,0,p['code'],name,p['seller'],now,p['ref'],p['days'],0.13,label(p),
         g,p['tax'],p['total'],*audit,None,0,1,None,0,0.36 if p['days'] else 0,'504003',None,
-        gd,e,ed,int(any(r[6] for r in p['items'])))
+        gd,e,ed,int(any(r[6] for r in p['items'])),*extra)
     for k,q,u,item,cost,_,d,t,i,x in items:
         add(c,'facturasdet',f,1,k,1,q,item,i/100,cost,u,t,d/100,int(not (i+x)),x/100)
         mutate(c,'UPDATE artsservs SET CantFacturada=CantFacturada+%s WHERE Articulo=%s',q,k)
-    add(c,'facturasformapago',f,p['days'] or 1,1,1,*audit,0,0,0)
+    if 'plan' in p:
+        for num,(day,due,principal,interest) in enumerate(p['plan'],1):
+            add(c,'facturasformapago',f,day,1/len(p['plan']),num,*audit,due,principal,0,interest)
+    else:
+        add(c,'facturasformapago',f,p['days'] or 1,1,1,*audit,0,0,0)
     check(row(c,'SELECT FechaVenta,Impresiones,Preimpresos,DigitalConsec FROM facturas WHERE Factura=%s',f)
           ==(None,0,None,0),'pre')
     return dict(odoo=p['id'],order=p['order'],native=f,code=p['code'],ref=p['ref'],total=p['total'],
@@ -197,13 +235,25 @@ STOCK_ADD = dict(ADD, articulosfisicoaju='Articulo,Bodega,Fecha,Consec,Referenci
 STOCK_EDIT = dict(EDIT, pgconsecutivos=EDIT['pgconsecutivos']+',Ajuste')
 
 
+NOTES='NotaVenta,TipoNota,FechaNota,Factura,Cliente,ClienteNomb,PorcFactura,PorcExento,ImptoVenta,TipoCambio,SubtotalExento,SubtotalGravable,DesctoExento,DesctoGravable,MontoImptoVenta,Interes,MontoTotal,Concepto,Actualizada,Aprobada,Preimpresos,Usuario,Estacion,FechaActualizacion'
+NOTEITEM='NotaVenta,PorMayor,Articulo,Consec,Bodega,Cant,DesctoAplicado,ArticuloNomb,Exento,TipoIVA,IVA,Exonera,Servicio,CostoUnit,PrecioUnit,Factura'
+NEW_ADD={'notasventa':NOTES,'notasventaart':NOTEITEM,'facturas':'Cuotas,PorcInteres,Interes','facturasformapago':'Intereses'}
+NEW_EDIT={'pgconsecutivos':'NotaVenta','pgestaciones':'UltNumNotaCredElec','facturas':'MontoNotas,FechaSaldoCero','facturasformapago':'Intereses,PagoExtra,FechaCancel'}
+def extend(orig, extra):
+    return dict(orig,**{t:orig[t]+','+v if t in orig else v for t,v in extra.items()})
+
+
 def scope(c):
     check(row(c,'SELECT DATABASE(),CURRENT_USER()')==(D,USER+'@127.0.0.1'),'writer')
     c.execute('SHOW GRANTS FOR CURRENT_USER()')
     rules=c.fetchall()
     c.erp78_movements=any('.'+MOVEMENT+' ' in r[0].replace(chr(96),'') for r in rules)
+    c.erp78_finance=any('.notasventa ' in r[0].replace(chr(96),'') for r in rules)
     try:
-        if c.erp78_movements:
+        if c.erp78_finance:
+            check(c.erp78_movements,'stock')
+            grants(rules,ONLY|{MOVEMENT,'notasventa','notasventaart'},extend(STOCK_ADD,NEW_ADD),extend(STOCK_EDIT,NEW_EDIT))
+        elif c.erp78_movements:
             grants(rules, ONLY|{MOVEMENT}, STOCK_ADD, STOCK_EDIT)
         else:
             grants(rules, ONLY, ADD, EDIT)
@@ -251,8 +301,10 @@ def allocate(c, p, seq):
 
 
 def add(c, table, *args):
-    check(len(args)==len(ADD[table].split(',')),'columns '+table)
     columns=ADD[table].split(',')
+    if len(args)>len(columns) and table in ('facturas','facturasformapago') and c.erp78_finance:
+        columns+=NEW_ADD[table].split(',')
+    check(len(args)==len(columns),'columns '+table)
     if not c.erp78_extended and table in ('facturas','facturasdet'):
         count=4 if table=='facturas' else 3
         check(not any(args[-count:]) and (table!='facturasdet' or args[-count-1]=='08'),
@@ -326,9 +378,17 @@ def settle_order(c, p, s):
     mutate(c,"""UPDATE facturas SET FechaVenta=NOW(),Impresiones=1,Preimpresos=%s,
           MontoCancelado=%s,FechaCancelado=%s,FechaActualizacion=NOW()
           WHERE Factura=%s AND Impresiones=0 AND FechaVenta IS NULL""",result['number'],paid,None if days else now,f)
-    mutate(c,"""UPDATE facturasformapago SET MontoCuota=%s,MontoPrincipal=%s,MontoCancelado=%s
-          WHERE Factura=%s AND Cuota=1 AND Dias=%s AND MontoCuota=0 AND MontoPrincipal=0 AND MontoCancelado=0""",
-          p['total'],p['total'],paid,f,days or 1)
+    if 'plan' in p:
+        c.execute("""SELECT Dias,MontoCuota,MontoPrincipal,Intereses FROM facturasformapago
+                     WHERE Factura=%s AND MontoCancelado=0 ORDER BY Cuota FOR UPDATE""",(f,))
+        plan=[list(r) for r in c.fetchall()]
+        check(plan==p['plan'] and row(c,'SELECT Cuotas,Interes FROM facturas WHERE Factura=%s',f)
+              ==(len(plan),p['interest']),'financed')
+        result.update(plan=plan,interest=p['interest'])
+    else:
+        mutate(c,"""UPDATE facturasformapago SET MontoCuota=%s,MontoPrincipal=%s,MontoCancelado=%s
+              WHERE Factura=%s AND Cuota=1 AND Dias=%s AND MontoCuota=0 AND MontoPrincipal=0 AND MontoCancelado=0""",
+              p['total'],p['total'],paid,f,days or 1)
     add(c,'pgdocumentospreimp',result['kind'],f,result['sequence'],0,1,result['number'],now,p['total'],round(g-gd,4),*audit)
     if r:
         add(c,'cobros',r,code,now,now,1,paid,ref,*audit)
