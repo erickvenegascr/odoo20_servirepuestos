@@ -16,6 +16,9 @@ def inspect_read(m, cfg):
     from tools.stage1_gateway import CatalogSource, assert_copy_grants, COMMERCIAL
     p=m['payload']
     key=p['check']
+    if key == 'mirror78':
+        from existencias import stock_page
+        return stock_page(cfg,p)
     if key in ('stock78', 'price78'):
         from movimiento import snapshot
         return snapshot(cfg,p)
@@ -94,6 +97,8 @@ def process(evt, cfg):
         op=validate(m)
         if op=='consulta' and 'check' in m['payload']:
             result=inspect_read(m,cfg)
+            if m['payload']['check']=='mirror78':
+                cli.timeout=(6,65)
         else:
             if op not in ('consulta','ping'):
                 identity(cfg,cli.call('catalog_info'))

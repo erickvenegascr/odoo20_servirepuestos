@@ -162,12 +162,8 @@ def inspect_order(c,p,pre):
         item,cost,qty,reserved=row(c,"""SELECT ArticuloNomb,CostoUnit,CantDisponible,CantFacturada
             FROM artsservs WHERE Articulo=%s AND Retenido=0 AND TipoIVA=%s AND ABS(IVA-%s)<0.000001
             AND Exento=%s AND Servicio=0 AND Combo=0 AND PorLote=0 FOR UPDATE""",k,t,(i+x)/100,int(not(i+x)))
-        wh=qty
-        if p.get('original')==1838142 and k==23020:
-            check(q==1 and qty==5 and reserved==int(not pre),'offset baseline')
-            wh=11
         check((qty-reserved>=q if pre else qty>=reserved>=q) and row(c,"""SELECT Cant FROM articulosbodegas
-              WHERE Articulo=%s AND Bodega=1 AND Deshabilitado=0 FOR UPDATE""",k)==(wh,), 'stock')
+              WHERE Articulo=%s AND Bodega=1 AND Deshabilitado=0 FOR UPDATE""",k)==(qty,), 'stock')
         items.append((k,q,u,item,cost,qty,d,t,i,x))
     return name,before,items,gap
 
@@ -401,9 +397,6 @@ def settle_order(c, p, s):
     for k,q,u,item,cost,qty,d,t,i,x in items:
         mutate(c,'UPDATE articulosbodegas SET Cant=Cant-%s,FechaUltVenta=NOW() WHERE Articulo=%s AND Bodega=1',q,k)
         mutate(c,'UPDATE artsservs SET CantDisponible=CantDisponible-%s,CantFacturada=CantFacturada-%s,FechaUltVenta=NOW() WHERE Articulo=%s',q,q,k)
-    if p.get('original')==1838142:
-        check(row(c,"""SELECT a.CantDisponible,a.CantFacturada,b.Cant FROM artsservs a
-            JOIN articulosbodegas b USING(Articulo) WHERE a.Articulo=23020 AND b.Bodega=1""")== (4,0,10),'offset after')
     if gap is None:
         check(row(c,'SELECT MontoTotal-MontoCancelado+MontoNotas FROM facturas WHERE Factura=%s',f)==(0,),'cash balance')
         after=before

@@ -165,7 +165,10 @@ def consume(cfg,stop,fd,client):
             begin=time.monotonic()
             ids=waiting()
             if ids or seen is None:
-                seen=send(cfg,fresh(),seen,client)
+                from existencias import publish_changes
+                inventory = publish_changes(client,ids) if ids else 0
+                if len(ids)>inventory or seen is None:
+                    seen=send(cfg,fresh(),seen,client)
                 acknowledge(ids)
                 print('outbox confirmed',len(ids),'ms',round(1000*(time.monotonic()-begin)),flush=True)
             retry=1

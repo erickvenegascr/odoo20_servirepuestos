@@ -75,6 +75,7 @@ class Wake(unittest.TestCase):
             return True
         with patch('retorno.wait_for_change',side_effect=signal), \
                 patch('retorno.waiting',side_effect=[[5],[3,5]]) as read, patch('retorno.fresh'), \
+                patch('existencias.publish_changes',return_value=0), \
                 patch('retorno.send',side_effect=[TimeoutError(),'ok']), patch('retorno.acknowledge') as ack, \
                 redirect_stdout(io.StringIO()):
             retorno.consume({},stop,0,None)

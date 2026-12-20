@@ -18,6 +18,19 @@ def snapshot(cfg, p):
           and type(keys) is list and 1 <= len(keys) <= 100
           and all(type(k) is int and 0 < k < 2**31 for k in keys)
           and keys == sorted(set(keys)), 'keys')
+    if p['check']=='price78':
+        with reader(cfg) as src:
+            rows = src.rows("""SELECT a.Articulo k,
+                a.CantDisponible*a.NumeroUnidades+a.CantDisponibleDet qty,
+                a.CantFacturada*a.NumeroUnidades+a.CantFacturadaDet held,
+                b.Cant*a.NumeroUnidades+b.CantDet wh
+                FROM artsservs a JOIN articulosbodegas b ON b.Articulo=a.Articulo AND b.Bodega=1
+                WHERE a.Articulo IN %s AND a.Retenido=0 AND b.Deshabilitado=0 AND a.Servicio=0
+                AND a.Combo=0 AND a.PorLote=0 AND a.NumeroUnidades IN (1,100)
+                AND a.CantDisponibleDet BETWEEN 0 AND a.NumeroUnidades-1
+                AND a.CantFacturadaDet BETWEEN 0 AND a.NumeroUnidades-1
+                AND b.CantDet BETWEEN 0 AND a.NumeroUnidades-1 ORDER BY a.Articulo""", (tuple(keys),))
+        return dict(detail='Disponibilidad de bodega 1',verified=True,stock=rows,captured=int(time.time()))
     with reader(cfg) as src:
         rows = src.rows("""SELECT a.Articulo k,a.CantDisponible qty,a.CantFacturada held,b.Cant wh
             FROM artsservs a JOIN articulosbodegas b ON b.Articulo=a.Articulo AND b.Bodega=1
