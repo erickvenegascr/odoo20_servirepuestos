@@ -65,3 +65,20 @@ class TestPOS(unittest.TestCase):
         p.update(series='NCE')
         with self.assertRaises(ValueError):
             validate(m)
+
+class TestStagingDay(unittest.TestCase):
+    def test_rounding_requires_day(self):
+        m=message(1,False)
+        p=m['payload']
+        del p['article'],p['quantity']
+        p.update(ref='P00000002',code='OTR',series='TEL',original=1838123,net=1396.45,
+                 tax=181.55,total=1578,items=[[10744,1,1396.50,0,'08',13,0,'']])
+        m['message_id']=str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+p['ref']))
+        self.assertEqual(validate(m),'pos78')
+        for bad in (dict(original=1864133),dict(original=True),dict(tax=181.54,net=1396.46),
+                    dict(net=1394.45,total=1576),dict(series='FAC')):
+            with self.assertRaises(ValueError):
+                validate(dict(m,payload=dict(p,**bad)))
+        del p['original']
+        with self.assertRaises(ValueError):
+            validate(m)
