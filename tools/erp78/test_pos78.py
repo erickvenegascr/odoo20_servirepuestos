@@ -1,0 +1,42 @@
+import unittest
+import uuid
+from intercambio import APP,DB,SRC,validate
+from pos78 import confirm
+
+
+def message(box=1, credit=True):
+    ref='POS78'+('F' if credit else 'T')+str(box)
+    p=dict(action='test.erp.v1',database=DB,source=SRC,company=1,currency='CRC',
+           run='ERP78',op='pos78',date='2026-12-20',model='pos.order',id=7,uuid=str(uuid.uuid4()),
+           ref=ref,box=box,code='T26OD' if box==1 else 'T261A',seller='044',article=272,quantity=1,
+           net=2100,tax=273,total=2373,balance=2373 if credit else 0,days=30 if credit else 0)
+    return dict(kind='request',message_id=str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+ref)),lease=str(uuid.uuid4()),payload=p)
+
+
+class TestPOS(unittest.TestCase):
+    def test_scope(self):
+        for box in (1,2):
+            for credit in (True,False):
+                self.assertEqual(validate(message(box,credit)),'pos78')
+        for key,value in [('database','wrong'),('source','wrong'),('box',True),('code','T261A'),
+                          ('net',2099),('seller','034'),('balance',0),('days',0),('quantity',2),
+                          ('ref','POS78T1'),('extra',''),('article',271),('model','account.move')]:
+            m=message()
+            m['payload'][key]=value
+            with self.assertRaises(ValueError):
+                validate(m)
+
+    def test_crosscheck(self):
+        p=message(2,False)['payload']
+        r=dict(native=1,receipt=2,debt=3,kind='TEL',sequence=4)
+        s=dict(sales=[dict(Factura=1,Cliente=p['code'],vendida=1,anulada=0,Impresiones=1,
+                           PedidoCliente=p['ref'],MontoTotal=2373,MontoCancelado=2373)],
+               receipts=[dict(Cobro=2,Cliente=p['code'],impreso=1,MontoTotal=2373)],
+               customers=[dict(Cliente=p['code'],MontoDeuda=3)])
+        self.assertEqual(confirm(p,r,s)['native'],1)
+        for k in s:
+            with self.assertRaises(ValueError):
+                confirm(p,r,dict(s,**{k:[]}))
+        s['sales'][0]['MontoCancelado']=0
+        with self.assertRaises(ValueError):
+            confirm(p,r,s)

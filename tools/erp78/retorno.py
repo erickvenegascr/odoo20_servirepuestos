@@ -105,7 +105,8 @@ def project(d,cfg):
                     if sold else 'prefactura')
             ref=y['ref'] or ''
             odoo=(y['number']==1864115 and ref=='ERP78V') or (
-                ref=='ERP78RT' and y['code']=='T26OD' and y['author']==1)
+                ref=='ERP78RT' and y['code']=='T26OD' and y['author']==1) or (
+                ref in ('POS78F1','POS78F2','POS78T1','POS78T2') and y['author']==1)
             docs.append(['venta',y['number'],y['code'],status,y['total'],y['due'] if sold else None,
                          'Odoo' if odoo else 'SGA',ref])
         for x in s['bills']:
