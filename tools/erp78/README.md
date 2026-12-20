@@ -146,6 +146,21 @@ credenciales, copias, eventos reales, archivos Access ni datos de terceros.
   los mensajes. Volver al servicio original solo tras validar el contrato de ping.
   Desactivar el lector y retirar sus cuentas exclusivas al desmantelar la prueba.
 
+## Cajas de prueba 01 y 02
+
+En el panel de staging, «Contrastar consecutivos SGA» comprueba que ambas
+estaciones deleguen la numeración en la 04. `cajas.py` solo lee la terminal 1
+y serie 0. Revisa los 50 números previos al ensayo y hasta 200 adicionales
+de cada tipo. La referencia de la copia es FEL 94254 y TEL 591316.
+Si cambian la delegación o los límites, detener la prueba y revisar el origen.
+El máximo histórico de otras épocas no determina el siguiente número.
+
+Se cuentan por separado números ausentes, duplicados, documentos con más
+de un número, claves ausentes o distintas y altas por estación. Se incluyen
+los anulados. El panel no reserva números ni emite comprobantes. Para probar
+concurrencia en la aplicación se necesita confirmar también cada documento,
+el identificador de la estación y el saldo en ambas interfaces.
+
 ## Verificación local sin conexión
 
 Con las dependencias del gateway instaladas, ejecutar desde la raíz del repositorio.

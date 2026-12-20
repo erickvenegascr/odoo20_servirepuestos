@@ -60,7 +60,10 @@ def inspect_read(m, cfg):
                 '%s %d%s' % (kind,a,'' if a==b and qty==1 and taken==0 else ' REVISAR') for kind,(a,b,qty,taken) in series.items())
             note+=' · SQL %.2f ms · sin reservar' % ms
             if p.get('preflight') is True:
-                return dict(report(d),detail=note,series=series,reserved=False)
+                from cajas import audit, display
+                tills=audit(src,series)
+                return dict(report(d),detail=note+'\n'+display(tills),series=series,
+                            stations=tills,reserved=False)
     return dict(report(d),detail='%s/%s · %s' % (p['step'],2,note))
 
 
