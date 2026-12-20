@@ -47,7 +47,7 @@ def validate(m):
     check(m['kind']=='request' and p['action']=='test.erp.v1' and p['database']==DB and p['source']==SRC
           and p['company']==1 and p['currency']=='CRC' and p['run']=='ERP78','event_scope')
     op=p['op']
-    if op=='pos78':
+    if op in ('so78','pos78'):
         from pos78 import contract as pos_contract
         pos_contract(mid,p)
         return op
@@ -98,7 +98,7 @@ def run_one(m, article):
         return dict(report(observed),detail='Reserva auxiliar LAB-%06d · sin numeración fiscal' % number)
     if op=='consulta':
         return dict(report(observed), detail='Lectura ODBC verificada en las dos copias')
-    if op=='pos78':
+    if op in ('so78','pos78'):
         from pos78 import apply_event, confirm
     elif op in APPLY:
         from comercial import apply_event, confirm

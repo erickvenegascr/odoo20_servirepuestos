@@ -7,7 +7,7 @@ from pos78 import confirm
 def message(box=1, credit=True):
     ref='POS78'+('F' if credit else 'T')+str(box)
     p=dict(action='test.erp.v1',database=DB,source=SRC,company=1,currency='CRC',
-           run='ERP78',op='pos78',date='2026-12-20',model='pos.order',id=7,uuid=str(uuid.uuid4()),
+           run='ERP78',op='pos78',date='2026-12-20',model='pos.order',order='S0001',native=1,origin=2,id=7,uuid=str(uuid.uuid4()),
            ref=ref,box=box,code='T26OD' if box==1 else 'T261A',seller='044',article=272,quantity=1,
            net=2100,tax=273,total=2373,balance=2373 if credit else 0,days=30 if credit else 0)
     return dict(kind='request',message_id=str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+ref)),lease=str(uuid.uuid4()),payload=p)

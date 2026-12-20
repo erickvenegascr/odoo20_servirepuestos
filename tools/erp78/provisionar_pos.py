@@ -23,7 +23,9 @@ ADD = dict(CASH,
     pgdocumentospreimp='TipoDocumento,Documento,Preimpreso,Serie,Terminal,Clave,FechaImpresion,MontoPreimpreso,SubtotalGravable,Usuario,Estacion,FechaActualizacion')
 EDIT = {
     'clientes':'MontoDeuda,FechaUltVenta,FechaUltPago',
-    'artsservs':'CantDisponible,FechaUltVenta',
+    'artsservs':'CantDisponible,FechaUltVenta,CantFacturada',
+    'facturas':'FechaVenta,Impresiones,Preimpresos,MontoCancelado,FechaCancelado,FechaActualizacion',
+    'facturasformapago':'MontoCuota,MontoPrincipal,MontoCancelado',
     'articulosbodegas':'Cant,FechaUltVenta',
     'pgconsecutivos':'Factura,Cobro',
     'pgestaciones':'UltNumFacturaElec,UltNumTiqueteElec',
