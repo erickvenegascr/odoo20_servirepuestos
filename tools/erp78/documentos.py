@@ -64,6 +64,7 @@ def contract(p):
     expected={
         'cliente':('res.partner','T26OD',dict(name='ERP78 CLIENTE ODOO',seller='044',days=30)),
         'compra':('purchase.order','ZQ1',dict(ref='ERP78OC',article=272,quantity=5,unit=2000,total=11300,abc='A')),
+        'previa_rt':('account.move','T26OD',dict(ref='ERP78RT',article=272,quantity=1,days=30,net=2100,tax=273,total=2373)),
         'venta':('account.move','T26OD',dict(ref='ERP78V',article=272,quantity=1,days=30,net=2100,tax=273,total=2373,balance=2373)),
         'servicio':('account.move','ZQ1',dict(ref='ERP78S',article=None,quantity=1,days=30,net=10000,tax=1300,total=11300,balance=11300)),
         'pago':('account.payment','ZQ1',dict(ref='ERP78S',before=11300,amount=4300,balance=7000)),
@@ -73,7 +74,9 @@ def contract(p):
     check(p['model']==model and p['code']==code and all(p[k]==v and type(p[k]) is not bool for k,v in values.items()),'data')
     if op=='compra':
         check(p['selection'] in ('*','A'),'ABC')
-    if op in ('venta','servicio'):
+    if op=='previa_rt':
+        check(p.get('draft') is True,'draft')
+    if op in ('venta','previa_rt','servicio'):
         check(p['net']*13==p['tax']*100 and p['net']+p['tax']==p['total'],'tax')
 
 
@@ -125,10 +128,14 @@ def create(c,p,seq):
         mutate(c,"UPDATE cuentaspagardet SET MontoPagosPend=MontoPagosPend+%s WHERE Acreedor=%s AND Factura=%s AND MontoPagosPend=0",value,code,ref)
         check(row(c,"SELECT a.Monto,b.Monto,a.Aplicado+0,a.Transfer+0 FROM pagos a JOIN pagosfacturas b USING(Pago) WHERE a.Pago=%s AND b.Factura=%s",n,ref)==(value,value,0,0),'allocation')
         return n
-    if op=='venta':
+    if op in ('venta','previa_rt'):
         n=sequence(c,'Factura','facturas',seq['Factura'])
         customer,seller,credit,debt=row(c,"SELECT ClienteNomb,Vendedor,TipoCredito,MontoDeuda FROM clientes JOIN clientesvendedores USING(Cliente) WHERE Cliente=%s FOR UPDATE",code)
-        check((customer,seller,credit,debt)==('ERP78 CLIENTE ODOO','044',30,0),'customer')
+        expected_debt=2000 if op=='previa_rt' else 0
+        check((customer,seller,credit,debt)==('ERP78 CLIENTE ODOO','044',30,expected_debt),'customer')
+        if op=='previa_rt':
+            check(row(c,"SELECT COUNT(*) FROM facturas WHERE Cliente=%s AND PedidoCliente=%s",code,p['ref'])==(0,),'duplicate')
+            check(row(c,"SELECT MontoTotal,MontoCancelado FROM facturas WHERE Cliente=%s AND Factura=1864115 AND Anulada=0",code)==(2373,373),'original debt')
         item=p['article']
         name,cost,rate,stock,reserved=row(c,"SELECT ArticuloNomb,CostoUnit,IVA,CantDisponible,CantFacturada FROM artsservs WHERE Articulo=%s AND Retenido=0 FOR UPDATE",item)
         check(rate==0.13 and stock-reserved>=1 and row(c,"SELECT Cant FROM articulosbodegas WHERE Articulo=%s AND Bodega=1",item)[0]>=1,'stock')
@@ -198,7 +205,7 @@ def confirm(p,receipt,s):
               and d['saldo']==p['before'] and d['saldo']-d['MontoPagosPend']==p['balance'],'payment readback')
         text=f'Pago {n} · ₡4.300 sin aplicar · saldo SGA ₡11.300 · Odoo ₡7.000'
     else:
-        check(op=='venta','unexpected')
+        check(op in ('venta','previa_rt'),'unexpected')
         x=find('sales','Factura',n)
         check(x['Cliente']==p['code'] and x['PedidoCliente']==p['ref'] and x['MontoTotal']==p['total']
               and not any(x[k] for k in ['vendida','anulada','Impresiones','MontoCancelado']),'sale readback')

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import time
 import uuid
-from observar import current
+from aviso import fresh
 
 APP='f995dfa7-db26-49a8-be57-3518b0cee6be'
 DB='servirepuestos-codex-sga-pruebas-etapa1-44426998'
@@ -34,7 +34,7 @@ def identity(cfg, info):
     check(o['url']=='https://'+DB+'.dev.odoo.com' and o['database']==info['database']==DB
           and o['company_id']==info['company_id']==1 and o['application_id']==info['application_id']==APP
           and info['source_instance']==SRC and info['neutralized'] is True
-          and info['reverse_transport'] in ('durable_poll','event_websocket') and info['sga_writes_enabled'] is False
+          and info['reverse_transport']=='event_websocket' and info['sga_writes_enabled'] is False
           and info.get('erp78_contract')==1 and info['stage1_ping_only'] is False,'odoo_scope')
 
 
@@ -47,7 +47,10 @@ def validate(m):
     check(m['kind']=='request' and p['action']=='test.erp.v1' and p['database']==DB and p['source']==SRC
           and p['company']==1 and p['currency']=='CRC' and p['run']=='ERP78','event_scope')
     op=p['op']
-    check(op in {'consulta','compra','cliente','servicio','pago','venta'} | APPLY,'unsupported')
+    if op=='serie_lab':
+        check(set(p)=={'action','database','source','company','currency','run','op'},'lab scope')
+        return op
+    check(op in {'consulta','compra','cliente','servicio','pago','venta','previa_rt'} | APPLY,'unsupported')
     if op!='consulta':
         check(mid==str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+op)) and type(p['id']) is int and p['id']>0,'business_id')
         check(abs((dt.date.fromisoformat(p['date'])-dt.datetime.now(dt.timezone(dt.timedelta(hours=-6))).date()).days)<=1,'stale_date')
@@ -84,7 +87,11 @@ def run_one(m, article):
     op=validate(m)
     if op=='ping':
         return dict(status='pong',sga_mode='read_only',environment='pruebas',source_instance=SRC,copy_read=article)
-    observed=current()
+    observed=fresh()
+    if op=='serie_lab':
+        from cola78 import issue
+        number=issue(m['message_id'],'Odoo')
+        return dict(report(observed),detail='Reserva auxiliar LAB-%06d · sin numeración fiscal' % number)
     if op=='consulta':
         return dict(report(observed), detail='Lectura ODBC verificada en las dos copias')
     if op in APPLY:
@@ -92,54 +99,34 @@ def run_one(m, article):
     else:
         from documentos import apply_event, confirm
     receipt=apply_event(m,observed)
-    for _ in range(18):
-        time.sleep(2)
-        try:
-            observed=current(after=receipt['utc'])
-        except ValueError:
-            continue
-        return dict(report(observed), **confirm(m['payload'],receipt,observed['commercial']))
-    raise TimeoutError('odbc_confirmation')
+    # A brand new signed challenge is emitted only after the SQL commit.
+    observed=fresh()
+    return dict(report(observed), **confirm(m['payload'],receipt,observed['commercial']))
 
 
 def run():
-    from tools.stage1_gateway import CONFIG_ROOT,CatalogOdoo,read_copy,validate_config,verify_odoo,exchange_ping,initialize_state,STATE
+    import threading
+    from tools.stage1_gateway import CONFIG_ROOT,CatalogOdoo,validate_config
+    from retorno import follow
+    from canal import serve
     cfg=validate_config(json.loads((CONFIG_ROOT/'stage1.json').read_text()))
     destination(cfg)
     cli=CatalogOdoo(cfg['odoo'],timeout=(8,15))
-    while True:
+    stop=threading.Event()
+    try:
         info=cli.call('catalog_info')
-        if 'erp78_contract' not in info:
-            verify_odoo(cli,cfg)
-            sqlite=initialize_state(STATE,APP)
-            try:
-                exchange_ping(cli,sqlite,APP,read_copy(cfg))
-            finally:
-                sqlite.close()
-        else:
+        identity(cfg,info)
+        thread=threading.Thread(target=follow,args=(cfg,stop),daemon=True,name='return78')
+        thread.start()
+        while thread.is_alive():
+            serve(cli,cfg)
+            info=cli.call('catalog_info')
             identity(cfg,info)
-            if info['reverse_transport']=='event_websocket':
-                from canal import serve
-                serve(cli,cfg)
-                continue
-            article=read_copy(cfg)
-            current()
-            page=cli.call('poll')
-            check(page['application_id']==APP,'scope')
-            for m in page['messages']:
-                validate(m)
-            for m in page['messages']:
-                try:
-                    result=run_one(m,article)
-                    reply=cli.call('ack',message_id=m['message_id'],lease=m['lease'],result=result)
-                    check(reply['status']=='acknowledged' and reply['message_id']==m['message_id'],'ack')
-                    print('verified',validate(m),m['message_id'],flush=True)
-                except Exception as err:
-                    code=err.args[0] if err.args and type(err.args[0]) is int else 0
-                    import traceback
-                    print('blocked',type(err).__name__,code,traceback.extract_tb(err.__traceback__)[-1].lineno,flush=True)
-                    raise
-        time.sleep(6)
+        raise RuntimeError('mirror closed')
+    finally:
+        stop.set()
+        cli.close()
+
 
 if __name__=='__main__':
     try:

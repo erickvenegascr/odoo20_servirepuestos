@@ -1,77 +1,59 @@
-"""Open the test directory, shed privileges, and forward only fresh authenticated snapshots."""
-import ctypes
+"""Subscribe to the test-only signal inode, the share and local requests, then drop privileges."""
 import os
-import select
-import struct
 import pwd
+import select
+import stat
 import sys
 import time
-import tempfile
+
 from observar import KEY, PATH, read_raw, validated
-
-def watch(folder):
-    libc=ctypes.CDLL(None,use_errno=True)
-    fd=libc.inotify_init1(os.O_CLOEXEC|os.O_NONBLOCK)
-    path=os.fsencode('/proc/self/fd/%d' % folder)
-    if fd<0 or libc.inotify_add_watch(fd,path,0x80|0x08|0x400|0x800)<0:
-        raise OSError('watch')
-    return fd
-
-
-def wait_for_snapshot(fd):
-    # Samba atomically renames the completed file. Recheck on overflow or timeout.
-    until=time.monotonic()+45
-    while time.monotonic()<until:
-        if not select.select([fd],[],[],max(0,until-time.monotonic()))[0]:
-            return
-        buf=os.read(fd,65536)
-        pos=0
-        while pos<len(buf):
-            _,mask,_,length=struct.unpack_from('iIII',buf,pos)
-            pos+=16
-            name=buf[pos:pos+length].rstrip(b'\0')
-            pos+=length
-            if mask & (0x400|0x800|0x8000):
-                raise OSError('watch lost')
-            if mask & 0x4000 or name==b'odbc78.json':
-                return
+from aviso import SIGNAL, SHARE, CHANGE, REQUEST, watch, changed, publish, send_challenge
 
 
 def start():
     os.umask(0o077)
     user=pwd.getpwnam('sgagwtest')
-    folder=os.open('/media/datos/shares/sgadatos/VER13_PRUEBAS',os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
-    fd=watch(folder)
+    folder=os.open(SHARE,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
+    target=os.open('avisos78',os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY,dir_fd=folder)
+    owner=os.fstat(target)
+    if owner.st_uid!=user.pw_uid or owner.st_mode & 0o022 or not stat.S_ISREG(os.lstat(SIGNAL).st_mode):
+        raise ValueError('scope')
+    pulse=watch(SIGNAL,2)
+    remote=watch('/proc/self/fd/%d' % folder,0x80|0x08)
     os.setgroups([])
     os.setgid(user.pw_gid)
     os.setuid(user.pw_uid)
     if not os.getuid() or os.geteuid()!=user.pw_uid or os.getgroups():
         sys.exit(1)
+    local=watch(PATH.parent)
     key=KEY.read_bytes()
-    last=0
-    try:
-        last=validated(read_raw(os.open(PATH,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)),key,time.time())['utc']
-    except (OSError,ValueError,KeyError,TypeError):
-        pass
-    previous=None
+    publish(CHANGE,b'start')
+    active=None
+    def release(token):
+        if token is not None:
+            try:
+                os.unlink('read78-'+token+'.txt',dir_fd=target)
+            except FileNotFoundError:
+                pass
     while True:
-        try:
-            data=read_raw(os.open('odbc78.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=folder))
-            row=validated(data,key,time.time())
-            if row['utc']<last:
-                raise ValueError('replay')
-            if row['utc']>last:
-                with tempfile.NamedTemporaryFile(dir=PATH.parent,delete=False) as out:
-                    out.write(data)
-                os.replace(out.name,PATH)
-                last=row['utc']
-            state='verified'
-        except Exception as exc:
-            state='blocked '+type(exc).__name__
-        if previous!=state:
-            print(state,flush=True)
-            previous=state
-        wait_for_snapshot(fd)
+        ready=select.select([pulse,local,remote],[],[])[0]
+        if pulse in ready and changed(pulse,''):
+            publish(CHANGE,b'signal')
+        if local in ready and changed(local,REQUEST.name):
+            release(active)
+            active=send_challenge(target,key)
+        if remote in ready and changed(remote,PATH.name) and active:
+            try:
+                data=read_raw(os.open(PATH.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=folder))
+                row=validated(data,key,time.time())
+                if row.get('challenge')!=active:
+                    raise ValueError('replay')
+                release(active)
+                publish(PATH,data)
+                active=None
+            except Exception as exc:
+                print('blocked',type(exc).__name__,flush=True)
+
 
 if __name__=='__main__':
     start()

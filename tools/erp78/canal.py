@@ -4,7 +4,7 @@ import threading
 import time
 import uuid
 
-from intercambio import APP, check, current, identity, report, run_one, validate
+from intercambio import APP, check, fresh, identity, report, run_one, validate
 
 LANES = {'ping','internal','vendor','customer','stock','read-odbc',
          'read-cuenta','read-proveedor','read-numeracion'}
@@ -18,7 +18,7 @@ def inspect_read(m, cfg):
     key=p['check']
     check(key in ('cuenta','proveedor','numeracion') and type(p['step']) is int and p['step'] in (1,2)
           and str(uuid.UUID(p['batch']))==p['batch'], 'verification')
-    d=current()
+    d=fresh()
     s=d['commercial']
     with CatalogSource(cfg['source']) as src:
         with src.connection.cursor() as c:
@@ -79,7 +79,6 @@ def process(evt, cfg):
             return retry
         check(m['message_id']==mid,'message')
         op=validate(m)
-        current()
         if op=='consulta' and 'check' in m['payload']:
             result=inspect_read(m,cfg)
         else:
@@ -170,12 +169,4 @@ def _stream(cli,cfg):
 
 
 def serve(cli,cfg):
-    from retorno import follow
-    stop=threading.Event()
-    thread=threading.Thread(target=follow,args=(cfg,stop),daemon=True,name='return78')
-    thread.start()
-    try:
-        _stream(cli,cfg)
-    finally:
-        stop.set()
-        thread.join(timeout=3)
+    _stream(cli,cfg)

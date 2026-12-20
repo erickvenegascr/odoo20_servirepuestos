@@ -108,12 +108,33 @@ static class Lector78 {
         cms.Encrypt(new CmsRecipient(recipient));
         return cms.Encode();
     }
-    static void Publish(bool check) {
+    static string Challenge(string key,string name) {
+        step="challenge";
+        if(!System.Text.RegularExpressions.Regex.IsMatch(name,@"\Aread78-[a-f0-9]{32}\.txt\z")) return null;
+        var path=Path.Combine(Share,"avisos78",name);
+        string raw;
+        try {
+            using(var file=File.OpenRead(path)) {
+                if(file.Length!=119) return null;
+                using(var reader=new StreamReader(file,utf)) raw=reader.ReadToEnd();
+            }
+        } catch(FileNotFoundException) {return null;}
+        if(!System.Text.RegularExpressions.Regex.IsMatch(raw,@"\AERP78-READ\.[0-9]{10}\.[0-9a-f]{32}\.[0-9a-f]{64}\z")) return null;
+        var fields=raw.Split('.');
+        if(Math.Abs((DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds-long.Parse(fields[1]))>15) return null;
+        using(var mac=new HMACSHA256(utf.GetBytes(key))) {
+            var expected=BitConverter.ToString(mac.ComputeHash(utf.GetBytes(raw.Substring(0,54)))).Replace("-","").ToLowerInvariant();
+            int diff=0;
+            for(int i=0;i<expected.Length;i++) diff|=expected[i]^fields[3][i];
+            if(diff!=0) return null;
+        }
+        return name=="read78-"+fields[2]+".txt"?fields[2]:null;
+    }
+    static void Publish(bool check,string challenge,string key) {
         step="station";
         if(IntPtr.Size!=4 || Array.IndexOf(Dns.GetHostAddresses(Dns.GetHostName()),IPAddress.Parse("192.168.2.78"))<0)
             throw new InvalidDataException();
-        var key=Key();
-        var payload=new {schema=1, station="192.168.2.78", bits=32, utc=(long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds,
+        var payload=new {schema=1, challenge=challenge, station="192.168.2.78", bits=32, utc=(long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds,
                           account=Read(key,true),commercial=Read(key,false)};
         step="publish";
         byte[] data=Seal(utf.GetBytes(json.Serialize(payload)));
@@ -127,28 +148,50 @@ static class Lector78 {
     }
     static int Main(string[] args) {
         if(args.Length==1 && args[0]=="--check") {
-            try { Publish(true); Console.WriteLine("CHECK OK"); return 0; }
+            try { Publish(true,"check",Key()); Console.WriteLine("CHECK OK"); return 0; }
             catch(Exception e) { Console.WriteLine("CHECK BLOCKED "+step+" "+e.GetType().Name); return 1; }
         }
-        bool once=args.Length==1 && args[0]=="--once";
+        if(args.Length!=0) return 2;
         using(var mutex=new Mutex(false,@"Local\SGA-Odoo-Lector78")) {
             try { if(!mutex.WaitOne(0)) return 2; } catch(AbandonedMutexException) {}
+            string last=null;
             try {
-                do {
-                    string state="OK";
-                    try { Publish(false); }
-                    catch(Exception e){
-                        state="BLOCKED "+step+" "+e.GetType().Name;
-                        var o=e as OdbcException;
-                        if(o!=null && o.Errors.Count>0) state+=" "+o.Errors[0].SQLState+" "+o.Errors[0].NativeError;
+                while(true) {
+                    try {
+                        var key=Key();
+                        using(var signal=new AutoResetEvent(false))
+                        using(var watcher=new FileSystemWatcher(Path.Combine(Share,"avisos78"))) {
+                            bool lost=false;
+                            var pending=new System.Collections.Concurrent.ConcurrentQueue<string>();
+                            Action<string> add=(name)=>{
+                                if(name!=null && name.StartsWith("read78-") && pending.Count<128){
+                                    pending.Enqueue(name); signal.Set();
+                                }
+                            };
+                            watcher.Renamed+=(s,e)=>add(e.Name);
+                            watcher.Created+=(s,e)=>add(e.Name);
+                            watcher.Changed+=(s,e)=>add(e.Name);
+                            watcher.Error+=(s,e)=>{ lost=true;signal.Set(); };
+                            watcher.EnableRaisingEvents=true;
+                            foreach(string file in Directory.EnumerateFiles(watcher.Path,"read78-*.txt"))
+                                add(Path.GetFileName(file));
+                            while(!lost) {
+                                string name;
+                                if(!pending.TryDequeue(out name)) {signal.WaitOne(); continue;}
+                                string id=Challenge(key,name);
+                                if(id!=null && id!=last) {
+                                    Publish(false,id,key);
+                                    last=id;
+                                    File.WriteAllText(Path.Combine(Here,"status.txt"),DateTime.UtcNow.ToString("s")+"Z OK EVENT",utf);
+                                }
+                            }
+                        }
+                    } catch(Exception e) {
+                        File.WriteAllText(Path.Combine(Here,"status.txt"),DateTime.UtcNow.ToString("s")+"Z BLOCKED "+step+" "+e.GetType().Name,utf);
+                        Thread.Sleep(1500); // reconnect after a fault only
                     }
-                    string line=DateTime.UtcNow.ToString("s")+"Z "+state;
-                    File.WriteAllText(Path.Combine(Here,"status.txt"),line,utf);
-                    try {File.WriteAllText(Share+"odbc78-status.txt",line,utf);} catch(IOException){} catch(UnauthorizedAccessException){}
-                    if(once) {Console.WriteLine(line);return state=="OK"?0:1;}
-                    Thread.Sleep(20000);
-                } while(true);
-            } finally { mutex.ReleaseMutex(); }
+                }
+            } finally {mutex.ReleaseMutex();}
         }
     }
 }

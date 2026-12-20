@@ -81,11 +81,11 @@ class ODBC(unittest.TestCase):
         odoo = dict(database=wire.DB, application_id=wire.APP, company_id=1)
         config = dict(odoo=dict(odoo, url='https://' + wire.DB + '.dev.odoo.com'))
         info = dict(odoo, source_instance=wire.SRC, neutralized=True,
-                    reverse_transport='durable_poll', sga_writes_enabled=False,
+                    reverse_transport='event_websocket', sga_writes_enabled=False,
                     erp78_contract=1, stage1_ping_only=False)
         wire.identity(config, info)
         for k, v in dict(database='another', application_id='other', company_id=2,
-                         source_instance='sgadata', neutralized=False, sga_writes_enabled=True,
+                         source_instance='sgadata', reverse_transport='durable_poll', neutralized=False, sga_writes_enabled=True,
                          erp78_contract=0, stage1_ping_only=True).items():
             with self.subTest(k=k), self.assertRaises(ValueError):
                 wire.identity(config, dict(info, **{k: v}))

@@ -130,7 +130,7 @@ class Mirror(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'ambiguous print'):
             sales_details(src,sales)
 
-    @patch('retorno.sales_details',return_value=[])
+    @patch('retorno.sales_details',return_value=[{'number':1864114}])
     def test_native_sale_and_prefactura(self, details):
         src = MagicMock()
         sale = dict(Cliente='T261A',Factura=1864114,PedidoCliente='ODOO821',MontoTotal=2398,
