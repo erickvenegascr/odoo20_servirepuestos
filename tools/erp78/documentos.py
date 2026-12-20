@@ -8,7 +8,7 @@ from intercambio import check, validate
 from preparar import CFG, D, W, R, INSERTS, UPDATES, TABLES
 
 
-def grants(rows):
+def grants(rows, tables=TABLES, inserts=INSERTS, updates=UPDATES):
     seen=set()
     for (line,) in rows:
         check('GRANT OPTION' not in line and ' TO ' in line,'grant')
@@ -20,16 +20,16 @@ def grants(rows):
             continue
         perms,scope=head.split(' ON ')
         schema,t=scope.split('.')
-        check(schema==D and t in TABLES and perms.startswith('GRANT SELECT'),'table')
+        check(schema==D and t in tables and perms.startswith('GRANT SELECT'),'table')
         seen.add(t)
         rest=perms[len('GRANT SELECT'):]
-        for verb,allowed in [('INSERT',INSERTS),('UPDATE',UPDATES)]:
+        for verb,allowed in [('INSERT',inserts),('UPDATE',updates)]:
             if t in allowed:
                 m=re.match(', '+verb+r' \(([A-Za-z0-9_, ]+)\)',rest)
                 check(m and set(m[1].replace(' ','').split(','))==set(allowed[t].split(',')),'columns')
                 rest=rest[m.end():]
         check(not rest,'extra privilege')
-    check(seen==TABLES|{R},'missing privileges')
+    check(seen==tables|{R},'missing privileges')
 
 
 def row(c,q,*args):

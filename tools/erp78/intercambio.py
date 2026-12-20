@@ -13,6 +13,7 @@ DB='servirepuestos-codex-sga-pruebas-etapa1-44426998'
 SRC='servirepuestos-pruebas-sgadata'
 ROOT='/opt/sga-gateway-pruebas/app'
 BASE=Path('/var/lib/sga-gateway-pruebas')
+APPLY = {'aplicar_pago', 'aplicar_venta', 'abono'}
 sys.path.insert(0,ROOT)
 
 
@@ -21,12 +22,19 @@ def check(test, code):
         raise ValueError(code)
 
 
+def destination(cfg):
+    o=cfg['odoo']
+    check(o['url']=='https://'+DB+'.dev.odoo.com' and o['database']==DB
+          and o['company_id']==1 and o['application_id']==APP,'destination')
+
+
 def identity(cfg, info):
+    destination(cfg)
     o=cfg['odoo']
     check(o['url']=='https://'+DB+'.dev.odoo.com' and o['database']==info['database']==DB
           and o['company_id']==info['company_id']==1 and o['application_id']==info['application_id']==APP
           and info['source_instance']==SRC and info['neutralized'] is True
-          and info['reverse_transport']=='durable_poll' and info['sga_writes_enabled'] is False
+          and info['reverse_transport'] in ('durable_poll','event_websocket') and info['sga_writes_enabled'] is False
           and info.get('erp78_contract')==1 and info['stage1_ping_only'] is False,'odoo_scope')
 
 
@@ -39,10 +47,13 @@ def validate(m):
     check(m['kind']=='request' and p['action']=='test.erp.v1' and p['database']==DB and p['source']==SRC
           and p['company']==1 and p['currency']=='CRC' and p['run']=='ERP78','event_scope')
     op=p['op']
-    check(op in {'consulta','compra','cliente','servicio','pago','venta'},'unsupported')
+    check(op in {'consulta','compra','cliente','servicio','pago','venta'} | APPLY,'unsupported')
     if op!='consulta':
         check(mid==str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+op)) and type(p['id']) is int and p['id']>0,'business_id')
         check(abs((dt.date.fromisoformat(p['date'])-dt.datetime.now(dt.timezone(dt.timedelta(hours=-6))).date()).days)<=1,'stale_date')
+    if op in APPLY:
+        from comercial import contract
+        contract(p)
     return op
 
 
@@ -66,7 +77,7 @@ def report(d):
     for x in s['receipts']:
         lines.append(f"Cobro {x['Cobro']} · ₡{x['MontoTotal']:,.2f}")
     return dict(report='\n'.join(lines),classes={str(x['Articulo']):x['Clasificacion'] for x in s['items']},
-                station_utc=d['utc'],verified=True)
+                station_utc=d['utc'],verified=True,finance78=1)
 
 
 def run_one(m, article):
@@ -76,7 +87,10 @@ def run_one(m, article):
     observed=current()
     if op=='consulta':
         return dict(report(observed), detail='Lectura ODBC verificada en las dos copias')
-    from documentos import apply_event, confirm
+    if op in APPLY:
+        from comercial import apply_event, confirm
+    else:
+        from documentos import apply_event, confirm
     receipt=apply_event(m,observed)
     for _ in range(18):
         time.sleep(2)
@@ -91,6 +105,7 @@ def run_one(m, article):
 def run():
     from tools.stage1_gateway import CONFIG_ROOT,CatalogOdoo,read_copy,validate_config,verify_odoo,exchange_ping,initialize_state,STATE
     cfg=validate_config(json.loads((CONFIG_ROOT/'stage1.json').read_text()))
+    destination(cfg)
     cli=CatalogOdoo(cfg['odoo'],timeout=(8,15))
     while True:
         info=cli.call('catalog_info')
@@ -103,6 +118,10 @@ def run():
                 sqlite.close()
         else:
             identity(cfg,info)
+            if info['reverse_transport']=='event_websocket':
+                from canal import serve
+                serve(cli,cfg)
+                continue
             article=read_copy(cfg)
             current()
             page=cli.call('poll')
@@ -126,5 +145,5 @@ if __name__=='__main__':
     try:
         run()
     except Exception as exc:
-        print('stopped',type(exc).__name__,flush=True)
+        print('stopped',type(exc).__name__,getattr(exc,'code','-'),flush=True)
         sys.exit(1)

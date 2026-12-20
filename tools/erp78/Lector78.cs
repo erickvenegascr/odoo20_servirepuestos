@@ -91,7 +91,24 @@ static class Lector78 {
             } finally {using(var end=new OdbcCommand("ROLLBACK",c)) end.ExecuteNonQuery();}
         }
     }
-    static void Publish() {
+    static byte[] Seal(byte[] plain) {
+        step="recipient";
+        var raw=File.ReadAllBytes(Path.Combine(Here,"mirror78.cer"));
+        using(var sha=SHA256.Create()) {
+            if(BitConverter.ToString(sha.ComputeHash(raw)).Replace("-","")!=
+               "09A89224AA826737774EF8C2793DB7C185AFE63F857BE48DABA557814F8573AF")
+                throw new InvalidDataException();
+        }
+        var recipient=new X509Certificate2(raw);
+        if(recipient.HasPrivateKey || recipient.NotBefore>DateTime.Now || recipient.NotAfter<=DateTime.Now)
+            throw new InvalidDataException();
+        step="encrypt";
+        var cms=new EnvelopedCms(new ContentInfo(plain),
+                                new AlgorithmIdentifier(new Oid("2.16.840.1.101.3.4.1.42")));
+        cms.Encrypt(new CmsRecipient(recipient));
+        return cms.Encode();
+    }
+    static void Publish(bool check) {
         step="station";
         if(IntPtr.Size!=4 || Array.IndexOf(Dns.GetHostAddresses(Dns.GetHostName()),IPAddress.Parse("192.168.2.78"))<0)
             throw new InvalidDataException();
@@ -99,22 +116,27 @@ static class Lector78 {
         var payload=new {schema=1, station="192.168.2.78", bits=32, utc=(long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds,
                           account=Read(key,true),commercial=Read(key,false)};
         step="publish";
-        byte[] data=utf.GetBytes(json.Serialize(payload));
+        byte[] data=Seal(utf.GetBytes(json.Serialize(payload)));
+        step="publish";
         using(var mac=new HMACSHA256(utf.GetBytes(key))) {
             var msg=new {data=Convert.ToBase64String(data),mac=Convert.ToBase64String(mac.ComputeHash(data))};
-            string target=Share+"odbc78.json", temp=target+"."+Guid.NewGuid().ToString()+".tmp";
+            string target=Share+(check?"odbc78-check.json":"odbc78.json"), temp=target+"."+Guid.NewGuid().ToString()+".tmp";
             File.WriteAllText(temp,json.Serialize(msg),utf);
             if(File.Exists(target)) File.Replace(temp,target,null); else File.Move(temp,target);
         }
     }
     static int Main(string[] args) {
+        if(args.Length==1 && args[0]=="--check") {
+            try { Publish(true); Console.WriteLine("CHECK OK"); return 0; }
+            catch(Exception e) { Console.WriteLine("CHECK BLOCKED "+step+" "+e.GetType().Name); return 1; }
+        }
         bool once=args.Length==1 && args[0]=="--once";
         using(var mutex=new Mutex(false,@"Local\SGA-Odoo-Lector78")) {
             try { if(!mutex.WaitOne(0)) return 2; } catch(AbandonedMutexException) {}
             try {
                 do {
                     string state="OK";
-                    try { Publish(); }
+                    try { Publish(false); }
                     catch(Exception e){
                         state="BLOCKED "+step+" "+e.GetType().Name;
                         var o=e as OdbcException;

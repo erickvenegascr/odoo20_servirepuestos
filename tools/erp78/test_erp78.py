@@ -48,6 +48,16 @@ def permissions():
 
 
 class ODBC(unittest.TestCase):
+    def setUp(self):
+        decoder = patch('observar.unseal', side_effect=lambda body: body)
+        self.decoder = decoder.start()
+        self.addCleanup(decoder.stop)
+
+    def test_unsigned_never_decrypted(self):
+        with self.assertRaisesRegex(ValueError, 'mac'):
+            validated(frame(snapshot()), b'wrong', 1001)
+        self.decoder.assert_not_called()
+
     def test_signature_and_age(self):
         data = snapshot()
         raw = frame(data)
