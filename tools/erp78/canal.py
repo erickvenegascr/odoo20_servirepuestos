@@ -16,6 +16,9 @@ def inspect_read(m, cfg):
     from tools.stage1_gateway import CatalogSource, assert_copy_grants, COMMERCIAL
     p=m['payload']
     key=p['check']
+    if key == 'abc78':
+        from compras import abc
+        return abc(fresh(),p)
     if key == 'mirror78':
         from existencias import stock_page
         return stock_page(cfg,p)
@@ -46,12 +49,14 @@ def inspect_read(m, cfg):
             from cajas import account_report
             note=account_report(src,s)
         elif key=='proveedor':
-            r=src.rows("""SELECT f.MontoDeudaReal saldo,p.MontoDeuda deuda
+            r=src.rows("""SELECT f.FacturaPrimaria ref,f.MontoDeudaReal saldo,p.MontoDeuda deuda
                 FROM cuentaspagar f JOIN proveedores p USING(Proveedor)
-                WHERE f.Proveedor='ZQ1' AND f.FacturaPrimaria='ERP78S'""")[0]
-            x=next(x for x in s['bills'] if x['Factura']=='ERP78S')
-            check(r['saldo']==r['deuda']==x['saldo'],'supplier')
-            note='Proveedor ZQ1 · saldo ₡{:,.2f}'.format(r['saldo'])
+                WHERE f.Proveedor='ZQ1' LIMIT 3""")
+            bills={x['Factura']:x['saldo'] for x in s['bills']}
+            total=sum(bills.values())
+            check(0<len(r)==len(bills)==len(s['bills'])<=2 and
+                  all(x['saldo']==bills[x['ref']] and x['deuda']==total for x in r),'supplier')
+            note='Proveedor ZQ1 · saldo ₡{:,.2f}'.format(total)
         else:
             r=src.rows("""SELECT f.Factura id,f.Estacion station, f.Preimpresos IS NULL empty_pre,
                 f.DigitalClave IS NULL empty_key, f.DigitalConsec digital,

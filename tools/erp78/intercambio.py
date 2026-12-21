@@ -13,6 +13,7 @@ DB='servirepuestos-codex-sga-pruebas-etapa1-44426998'
 SRC='servirepuestos-pruebas-sgadata'
 ROOT='/opt/sga-gateway-pruebas/app'
 BASE=Path('/var/lib/sga-gateway-pruebas')
+BUY = {'recepcion78','factura78','pago78','recibo78a','recibo78b'}
 APPLY = {'aplicar_pago', 'aplicar_venta', 'abono'}
 sys.path.insert(0,ROOT)
 
@@ -47,6 +48,10 @@ def validate(m):
     check(m['kind']=='request' and p['action']=='test.erp.v1' and p['database']==DB and p['source']==SRC
           and p['company']==1 and p['currency']=='CRC' and p['run']=='ERP78','event_scope')
     op=p['op']
+    if op in BUY:
+        from compras import contract
+        contract(mid,p)
+        return op
     if op=='corte78':
         from corte78 import contract
         contract(mid,p)
@@ -92,7 +97,7 @@ def report(d):
     for x in s['receipts']:
         lines.append(f"Cobro {x['Cobro']} · ₡{x['MontoTotal']:,.2f}")
     return dict(report='\n'.join(lines),classes={str(x['Articulo']):x['Clasificacion'] for x in s['items']},
-                station_utc=d['utc'],verified=True,finance78=1)
+                station_utc=d['utc'],verified=True,finance78=1,compras78=1)
 
 
 def run_one(m, article):
@@ -106,7 +111,9 @@ def run_one(m, article):
         return dict(report(observed),detail='Reserva auxiliar LAB-%06d · sin numeración fiscal' % number)
     if op=='consulta':
         return dict(report(observed), detail='Lectura ODBC verificada en las dos copias')
-    if op=='corte78':
+    if op in BUY:
+        from compras import apply_event, confirm
+    elif op=='corte78':
         from corte78 import apply_event, confirm
     elif op=='entrada78':
         from movimiento import apply_event, confirm

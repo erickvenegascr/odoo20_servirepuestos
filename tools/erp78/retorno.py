@@ -111,20 +111,27 @@ def project(d,cfg):
                          'Odoo' if odoo else 'SGA',ref])
         for x in s['bills']:
             docs.append(['compra',x['Factura'],'ZQ1',balance_status(x['Monto'],x['MontoCancelado'],x['saldo']),
-                         x['Monto'],x['saldo'],'Odoo' if x['Factura']=='ERP78S' else 'SGA','ERP78S'])
+                         x['Monto'],x['saldo'],'Odoo' if x['Factura'] in ('ERP78S','ERP78M') else 'SGA',x['Factura']])
         for x in s['orders']:
             check(x['Articulo']==272,'item')
             state='recibido' if x['CantRecibida']==x['CantPedida'] else 'parcial' if x['CantRecibida'] else 'pendiente'
             docs.append(['pedido',x['Pedido'],'ZQ1',state,x['CantPedida'],None,
                          'Odoo' if x['Pedido']==57057 else 'SGA','ERP78OC' if x['Pedido']==57057 else ''])
+        collections={x['id']:x['ref'] for x in src.rows("""SELECT h.Cobro id,f.PedidoCliente ref
+            FROM cobros h JOIN cobrosfacturas d USING(Cobro) JOIN facturas f USING(Factura)
+            WHERE h.Cliente IN ('T26OD','T261A') AND h.Usuario='ERP78'
+            AND d.Factura IN (1864115,1864120) AND h.Cliente=f.Cliente LIMIT 20""")} if s["receipts"] else {}
+        payments={x['id']:x['ref'] for x in src.rows("""SELECT h.Pago id,d.Factura ref
+            FROM pagos h JOIN pagosfacturas d USING(Pago)
+            WHERE h.Acreedor='ZQ1' AND h.Usuario='ERP78' AND d.Factura IN ('ERP78S','ERP78M') LIMIT 20""")} if s["payments"] else {}
         for x in s['receipts']:
             docs.append(['cobro',x['Cobro'],x['Cliente'],'aplicado' if x['impreso'] else 'registrado',
-                         x['MontoTotal'],None,'Odoo' if x['Cobro']==737361 else 'SGA',
-                         'ERP78V' if x['Cobro']==737361 else ''])
+                         x['MontoTotal'],None,'Odoo' if x['Cobro'] in collections else 'SGA',
+                         collections.get(x['Cobro'],'')])
         for x in s['payments']:
             docs.append(['pago',x['Pago'],'ZQ1','aplicado' if x['aplicado'] else 'registrado',
-                         x['Monto'],None,'Odoo' if x['Pago']==28358 else 'SGA',
-                         'ERP78S' if x['Pago']==28358 else ''])
+                         x['Monto'],None,'Odoo' if x['Pago'] in payments else 'SGA',
+                         payments.get(x['Pago'],'')])
     return dict(docs=docs,series=series,sales=details)
 
 
