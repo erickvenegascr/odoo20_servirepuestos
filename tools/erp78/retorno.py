@@ -118,7 +118,7 @@ def project(d,cfg):
             docs.append(['pedido',x['Pedido'],'ZQ1',state,x['CantPedida'],None,
                          'Odoo' if x['Pedido']==57057 else 'SGA','ERP78OC' if x['Pedido']==57057 else ''])
         collections={x['id']:x['ref'] for x in src.rows("""SELECT h.Cobro id,f.PedidoCliente ref
-            FROM cobros h JOIN cobrosfacturas d USING(Cobro) JOIN facturas f USING(Factura)
+            FROM cobros h JOIN cobrosfacturas d USING(Cobro) JOIN facturas f ON f.Factura=d.Factura
             WHERE h.Cliente IN ('T26OD','T261A') AND h.Usuario='ERP78'
             AND d.Factura IN (1864115,1864120) AND h.Cliente=f.Cliente LIMIT 20""")} if s["receipts"] else {}
         payments={x['id']:x['ref'] for x in src.rows("""SELECT h.Pago id,d.Factura ref
