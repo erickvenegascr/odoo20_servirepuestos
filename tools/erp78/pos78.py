@@ -9,6 +9,7 @@ import uuid
 import pymysql
 from intercambio import APP, check, validate
 from documentos import row, mutate, grants
+import despacho
 from provisionar_pos import D, R, FILE, USER, ADD, EDIT, ONLY
 
 BOX = {1: ('T26OD', 'ERP78 CLIENTE ODOO'), 2: ('T261A', 'E2E261219 CLIENTE A')}
@@ -246,13 +247,17 @@ def scope(c):
     check(row(c,'SELECT DATABASE(),CURRENT_USER()')==(D,USER+'@127.0.0.1'),'writer')
     c.execute('SHOW GRANTS FOR CURRENT_USER()')
     rules=c.fetchall()
+    c.erp78_dispatch=any('.facturasbodegas ' in r[0].replace(chr(96),'') for r in rules)
     c.erp78_movements=any('.'+MOVEMENT+' ' in r[0].replace(chr(96),'') for r in rules)
     c.erp78_finance=any('.notasventa ' in r[0].replace(chr(96),'') for r in rules)
     c.erp78_returns=any('.cobros ' in r[0].replace(chr(96),'') and 'UPDATE' in r[0] for r in rules)
     try:
         if c.erp78_finance:
             check(c.erp78_movements,'stock')
-            grants(rules,ONLY|{MOVEMENT,'notasventa','notasventaart'},extend(STOCK_ADD,NEW_ADD),extend(STOCK_EDIT,dict(NEW_EDIT,**REFUND_EDIT) if c.erp78_returns else NEW_EDIT))
+            shipping = despacho.INSERT if c.erp78_dispatch else {}
+            grants(rules, ONLY|{MOVEMENT,'notasventa','notasventaart'}|set(shipping),
+                   extend(STOCK_ADD,dict(NEW_ADD,**shipping)),
+                   extend(STOCK_EDIT,dict(NEW_EDIT,**REFUND_EDIT) if c.erp78_returns else NEW_EDIT))
         elif c.erp78_movements:
             grants(rules, ONLY|{MOVEMENT}, STOCK_ADD, STOCK_EDIT)
         else:
@@ -499,7 +504,10 @@ def apply_event(m,observed):
                 db.rollback()
                 return json.loads(saved[1])
             pre = p['op']=='so78'
+            check(c.erp78_dispatch, 'warehouse grants')
             result=(reserve if pre else create)(c,p,observed['commercial'])
+            if not pre:
+                despacho.attach(c,p,result)
             mutate(c,'INSERT INTO '+R+' VALUES (%s,%s,%s,%s)',mid,('SO' if pre else '')+p['ref'],key,json.dumps(result))
         db.commit()
         print('POS SQL commit ms',p['ref'],round((time.monotonic()-start)*1000),flush=True)
@@ -507,6 +515,11 @@ def apply_event(m,observed):
 
 
 def confirm(p,r,s):
+    if 'dispatch' in r:
+        with session() as db, db.cursor() as c:
+            scope(c)
+            despacho.record(c,p,r,verify=True)
+            db.rollback()
     if 'items' in p and p['code'] not in ('T26OD','T261A','T261B'):
         # Windows only exposes its synthetic sample and the global counters.
         # Re-read the acknowledged primary key on a distinct connection.
