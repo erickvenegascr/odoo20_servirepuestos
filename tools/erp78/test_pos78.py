@@ -41,6 +41,28 @@ class TestPOS(unittest.TestCase):
         with self.assertRaises(ValueError):
             confirm(p,r,s)
 
+    def test_four_place_sale_and_checkout(self):
+        for pre in (True,False):
+            m=message(1,False)
+            p=m['payload']
+            del p['article'],p['quantity']
+            p.update(ref='P00000345',series='TEL',box=1,code='OTR',seller='02',net=2740.62,
+                     tax=356.28,total=3096.90,items=[[2440,6,507.522,10,'08',13,0,'']])
+            if pre:
+                del p['native'],p['origin'],p['uuid']
+                p.update(id=345,op='so78',model='sale.order')
+            else:
+                p['origin']=345
+            m['message_id']=str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+('SO' if pre else '')+p['ref']))
+            self.assertEqual(validate(m),p['op'])
+            for key,value in [('total',3096.901),('net',2740.61),('tax',356.27),('balance',1)]:
+                with self.assertRaises(ValueError):
+                    validate(dict(m,payload=dict(p,**{key:value})))
+            for price in [507.52204,507.52]:
+                p['items'][0][2]=price
+                with self.assertRaises(ValueError):
+                    validate(m)
+
     def test_order_lines(self):
         m=message(2,False)
         p=m['payload']

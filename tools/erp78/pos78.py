@@ -69,14 +69,16 @@ def order_contract(mid,p):
           and mid==str(uuid.uuid5(uuid.UUID(APP),'ERP78/'+('SO' if pre else '')+p['ref'])), 'order reference')
     for k,n in [('order',30),('seller',5),('code',5)]:
         check(isinstance(p[k],str) and 0<len(p[k])<=n and p[k].isprintable() and p[k]==p[k].strip(),'code')
-    def money(v):
-        check(type(v) in (int,float) and 0<=v<=100000000 and round(v,2)==v,'amount')
+    def money(v, places=2):
+        check(type(v) in (int,float) and 0<=v<=100000000 and round(v,places)==v,'amount')
         return Decimal(str(v))
     check(isinstance(p['items'],list) and 1<=len(p['items'])<=20,'items')
     net=vat=Decimal(0)
     last=0
     for k,q,u,d,t,i,x,auth in p['items']:
-        check(type(k) is type(q) is int and last<k<2**31 and 1<=q<=999 and money(u)>0,'article')
+        # PrecioUnit is DOUBLE(19,4). The document totals still have two decimals.
+        unit=money(u,4)
+        check(type(k) is type(q) is int and last<k<2**31 and 1<=q<=999 and unit>0,'article')
         if p.get('original')==1838054:
             check(k==29523 and q==1 and d==4.91801724,'discount precision')
             pct=Decimal(str(d))
@@ -84,7 +86,7 @@ def order_contract(mid,p):
             pct=money(d)
         check(0<=pct<100 and t in TARIFF and money(i)+money(x)==TARIFF[t]
               and ((not x and auth=='') or (x and not i and isinstance(auth,str) and len(auth)==2)),'tax')
-        base=q*money(u)*(1-pct/100)
+        base=q*unit*(1-pct/100)
         net+=base
         vat+=base*money(i)/100
         last=k
@@ -144,7 +146,7 @@ def inspect_order(c,p,pre):
     name,credit,limit,before,ex,kind,doc=row(c,"""SELECT ClienteNomb,TipoCredito,LimiteCredito,MontoDeuda,ROUND(Exento,6),TipoExonera,(LENGTH(TRIM(NumExonera))>0 AND LENGTH(TRIM(InstitExonera))>0 AND FechaExonera IS NOT NULL)
         FROM clientes WHERE Cliente=%s FOR UPDATE""",code)
     # A cash ticket has zero receivable impact. Avoid scanning years of counter sales.
-    if 'original' in p and not p['days']:
+    if not p['days'] and p['balance']==0:
         gap=None
     else:
         gap=round((debt(c,code) or 0)-before,4)
@@ -190,6 +192,11 @@ def reserve_order(c,p,s):
     for k,q,u,item,cost,_,d,t,i,x in items:
         add(c,'facturasdet',f,1,k,1,q,item,i/100,cost,u,t,d/100,int(not (i+x)),x/100)
         mutate(c,'UPDATE artsservs SET CantFacturada=CantFacturada+%s WHERE Articulo=%s',q,k)
+    if 'original' not in p:
+        c.execute('SELECT Articulo,CantVendida,PrecioUnit,ROUND(DesctoAplicado*100,2) FROM facturasdet WHERE Factura=%s ORDER BY Articulo',(f,))
+        check(list(c.fetchall())==[(k,q,u,d) for k,q,u,d,*_ in p['items']],'stored order lines')
+        check(row(c,'SELECT MontoTotal,MontoImptoVenta FROM facturas WHERE Factura=%s',f)
+              ==(p['total'],p['tax']),'stored order totals')
     if 'plan' in p:
         for num,(day,due,principal,interest) in enumerate(p['plan'],1):
             add(c,'facturasformapago',f,day,1/len(p['plan']),num,*audit,due,principal,0,interest)
