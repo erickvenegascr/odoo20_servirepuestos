@@ -1,0 +1,17 @@
+[Unit]
+Description=Lectura firmada de la estacion SGA de pruebas 78
+After=local-fs.target
+RequiresMountsFor=/media/datos/shares/sgadatos/VER13_PRUEBAS
+[Service]
+Type=simple
+WorkingDirectory=/opt/sga-gateway-pruebas/eventos
+ExecStart=/opt/sga-gateway/venv/bin/python -E -s -B /opt/sga-gateway-pruebas/eventos/enlace.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
+Restart=on-failure
+RestartSec=20
+[Install]
+WantedBy=multi-user.target
